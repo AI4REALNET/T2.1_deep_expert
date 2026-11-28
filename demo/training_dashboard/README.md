@@ -82,8 +82,33 @@ Each call trains one agent and writes it in `local_data/l2rpn_case14_sandbox/Dee
 | `--initial_epsilon2`, `--final_epsilon2` | 0.6, 0.3 | slow decay of $\varepsilon_2$ (expert and zone variants) |
 | `--expert_zone_size` | 2 | substations ranked first by the expert kept in the zone (zone variant, 0 for all) |
 | `--step_for_final_epsilon` | 100000 | steps for $\varepsilon$ to reach its final value (all variants) |
+| `--final_epsilon` | 0.00025 | final value of $\varepsilon$, kept until the end (all variants) |
+| `--update_freq` | 128 | training steps between two updates of the network |
+| `--obs_attrs` | `rho` | attributes of the observation given to the network, e.g. `rho,topo_vect,line_status` |
+| `--reward` | `l2rpn` | `l2rpn`, `l2rpn_scaled` or `margin`, see [Reward](#reward) |
 | `--eval_every` | 20000 | steps between two evaluations of the greedy policy |
 | `--snapshot_every` | 250 | steps between two sampled decisions (see below) |
+
+The defaults are those of the released model. With them, the network is updated only every 128 steps (about 7,700
+updates in 1M steps), sees only the line loads, and $\varepsilon$ is almost 0 after 50k steps: in the first studies,
+the greedy policies end up playing one fixed topology and survive about as long as "do nothing". `--update_freq 4`
+(32 times more updates, about 3 times slower), `--obs_attrs rho,topo_vect,line_status` and `--final_epsilon 0.01`
+address these three points. The attributes of the observation are not scaled: prefer those of order 1 (`rho`,
+`topo_vect`, `line_status`, `time_before_cooldown_sub`...) to powers in MW.
+
+### Reward
+
+| `--reward` | Per step | At game over |
+|---|---|---|
+| `l2rpn` | grid2op `L2RPNReward`: sum over the lines of $1-\min(\rho,1)^2$, between 0 and the number of lines (20) | 0 |
+| `l2rpn_scaled` | the same divided by the number of lines, between 0 and 1 | 0 |
+| `margin` | 1 while every line is loaded at 80% or less, decreasing to 0 when the most loaded one reaches 120% | -1 |
+
+`l2rpn` gives Q-values in the thousands (about 16 per step, discount 0.99), while an action only changes the loads of a
+few lines: the differences between actions are small compared with the values to learn. An overloaded line counts 0
+whatever its overload, and a disconnected line counts as a line without flow, i.e. fully satisfactory. `l2rpn_scaled`
+only changes the scale; `margin` follows the most loaded line, the one that endangers the grid, and penalises the game
+over. The rewards are defined in [`ExpertAgent/DeepQExpert/rewards.py`](../../ExpertAgent/DeepQExpert/rewards.py).
 
 ### On a HPC cluster (Slurm)
 

@@ -68,6 +68,17 @@ def parse_args(argv=None):
     exploration.add_argument("--expert_min_relief", type=float, default=0.05,
                              help="without overload, an expert action is kept if it lowers the max rho by this value")
 
+    learning = parser.add_argument_group("learning (same for all variants)")
+    learning.add_argument("--update_freq", type=int, default=128,
+                          help="training steps between two updates of the network (128: as the released model)")
+    learning.add_argument("--obs_attrs", default="rho",
+                          help="comma separated attributes of the observation given to the network, for instance "
+                               "rho,topo_vect,line_status (they are not scaled: prefer attributes of order 1)")
+    learning.add_argument("--reward", choices=("l2rpn", "l2rpn_scaled", "margin"), default="l2rpn",
+                          help="l2rpn: grid2op L2RPNReward (as the released model); l2rpn_scaled: the same divided "
+                               "by the number of lines; margin: margin of the most loaded line, -1 at game over "
+                               "(see ExpertAgent/DeepQExpert/rewards.py)")
+
     recording = parser.add_argument_group("recording")
     recording.add_argument("--window", type=int, default=1000, help="steps per row of windows.csv")
     recording.add_argument("--snapshot_every", type=int, default=250,
@@ -101,8 +112,8 @@ def git_commit(repo_dir):
 def make_envs(args):
     import grid2op
     from grid2op.Parameters import Parameters
-    from grid2op.Reward import L2RPNReward
     from grid2op.Chronics import MultifolderWithCache
+    from ExpertAgent.DeepQExpert.rewards import REWARDS
     try:
         from lightsim2grid import LightSimBackend
         backend_cls = LightSimBackend
@@ -119,7 +130,8 @@ def make_envs(args):
     param.NB_TIMESTEP_COOLDOWN_SUB = 2
     param.NB_TIMESTEP_COOLDOWN_LINE = 2
 
-    env = grid2op.make(env_path, param=param, reward_class=L2RPNReward, backend=backend_cls(),
+    reward_class = REWARDS[args.reward]
+    env = grid2op.make(env_path, param=param, reward_class=reward_class, backend=backend_cls(),
                        chronics_class=MultifolderWithCache)
     env.chronics_handler._set_max_iter(7 * 288)
     pattern = TRAIN_FILTER.get(args.env_name)
@@ -128,7 +140,7 @@ def make_envs(args):
     env.chronics_handler.real_data.reset()
     env.seed(args.seed)
 
-    eval_env = grid2op.make(env_path, param=param, reward_class=L2RPNReward, backend=backend_cls())
+    eval_env = grid2op.make(env_path, param=param, reward_class=reward_class, backend=backend_cls())
     train_chronics = sorted(os.path.basename(p) for p in env.chronics_handler.real_data.subpaths)
     if args.eval_chronics:
         eval_chronics = [c.strip() for c in args.eval_chronics.split(",") if c.strip()]
@@ -174,7 +186,7 @@ def main(argv=None):
     tp.lr = 1e-4
     tp.lr_decay_steps = 30000
     tp.minibatch_size = 256
-    tp.update_freq = 128
+    tp.update_freq = args.update_freq
     tp.step_increase_nb_iter = 100
     tp.min_iter = 10
     tp.update_nb_iter = 100
@@ -196,7 +208,11 @@ def main(argv=None):
     tp.expert_exploration = "zone" if args.variant == "zone" else "actions"
     tp.expert_zone_size = args.expert_zone_size
 
-    li_attr_obs_X = ["rho"]
+    li_attr_obs_X = [a.strip() for a in args.obs_attrs.split(",") if a.strip()]
+    known = list(env.observation_space.attr_list_vect)
+    unknown = [a for a in li_attr_obs_X if a not in known]
+    if unknown:
+        raise SystemExit(f"error: unknown observation attributes {unknown}, choose among {known}")
     kwargs_archi = {"observation_size": DeepQ_NNParam.get_obs_size(env, li_attr_obs_X),
                     "sizes": [800, 800, 800, 494, 494, 494],
                     "activs": ["relu" for _ in range(6)],
@@ -214,7 +230,7 @@ def main(argv=None):
         "status": "running", "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "finished": None, "duration_s": None,
         "training_param": tp.to_dict(), "nn_architecture": {k: v for k, v in kwargs_archi.items()},
-        "action_size": int(kwargs_archi["action_size"]),
+        "action_size": int(kwargs_archi["action_size"]), "reward": args.reward,
         "train_chronics": train_chronics, "eval_chronics": eval_chronics, "eval_max_steps": args.eval_max_steps,
         "recording": {"window": args.window, "snapshot_every": args.snapshot_every,
                       "snapshot_rho": args.snapshot_rho or args.expert_rho_threshold,

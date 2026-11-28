@@ -10,6 +10,7 @@ from typing import Optional
 import configparser
 import numpy as np
 import pandas as pd
+import tensorflow as tf
 
 # from ExpertOp4Grid
 from alphaDeesp.core.grid2op.Grid2opSimulation import Grid2opSimulation
@@ -56,6 +57,7 @@ class DeepQ_NN(BaseDeepQ):
         self._all_actions = []
         self._expert_errors = 0
         self._action_subs = None
+        self._target_update = None
         self.last_decision = {"source": "exploit", "expert": None}
         # for ExpertOp4Grid
         self.config_parser = configparser.ConfigParser()
@@ -96,8 +98,16 @@ class DeepQ_NN(BaseDeepQ):
         """
         if tau is None:
             tau = self._training_param.tau
-        for src, dest in zip(self._model.trainable_variables, self._target_model.trainable_variables):
-            dest.assign(tau * np.asarray(src) + (1.0 - tau) * np.asarray(dest))
+        key = (id(self._model), id(self._target_model))
+        if self._target_update is None or self._target_update[0] != key:
+            sources, targets = self._model.trainable_variables, self._target_model.trainable_variables
+
+            @tf.function
+            def update(rate):
+                for src, dest in zip(sources, targets):
+                    dest.assign(rate * src.value + (1.0 - rate) * dest.value)
+            self._target_update = (key, update)
+        self._target_update[1](tf.constant(tau, dtype=tf.float32))
 
     def predict_movement(self, data, epsilon, env=None, obs=None, epsilon2=None, batch_size=None, training=False):
         """Choose the action, epsilon-greedy with an exploration guided by the expert.
