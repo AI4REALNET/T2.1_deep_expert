@@ -16,18 +16,22 @@ import plotly.graph_objects as go
 from dash import Dash, dcc, html, Input, Output, State, Patch, ctx, no_update
 import dash_bootstrap_components as dbc
 
-# colours: categorical slots 1-3 of the reference palette (validated together), status palette for the line loads
-VARIANT_COLOR = {"expert": "#257de0", "baseline": "#f47230"}
-VARIANT_FILL = {"expert": "rgba(37,125,224,0.15)", "baseline": "rgba(244,114,48,0.15)"}
-VARIANT_LABEL = {"expert": "Expert-guided exploration", "baseline": "Random exploration"}
-ZONE_COLOR = "#00b894"
+# colours: categorical slots 1-3 of the reference palette (validated together) for the variants, status palette for
+# the line loads, neutral inks for the expert zone and the action on the grid
+VARIANT_COLOR = {"expert": "#257de0", "baseline": "#f47230", "zone": "#00b894"}
+VARIANT_FILL = {"expert": "rgba(37,125,224,0.15)", "baseline": "rgba(244,114,48,0.15)",
+                "zone": "rgba(0,184,148,0.15)"}
+VARIANT_LABEL = {"expert": "Explores expert actions", "zone": "Explores in the expert zone",
+                 "baseline": "Explores at random"}
+ZONE_COLOR = "#666666"
 ACTION_COLOR = "#191919"
 TEXT, TEXT2, GRIDLINE, SURFACE = "#191919", "#666666", "#e6e6e6", "#ffffff"
 LOAD_COLOR = {"normal": "#9c9c9c", "warning": "#fbb315", "critical": "#dc3c3d", "off": "#d0d0d0"}
 SOURCE_LABEL = {"exploit": "exploited (highest Q-value)",
                 "explore_random": "explored: random action",
-                "explore_expert": "explored: action proposed by the expert"}
-VARIANTS = ("expert", "baseline")
+                "explore_expert": "explored: action proposed by the expert",
+                "explore_zone": "explored: random action in the expert zone"}
+VARIANTS = ("expert", "zone", "baseline")
 
 
 # ---------------------------------------------------------------------------------------------- data
@@ -184,9 +188,11 @@ def convergence_figure(runs, study, x_axis):
 
 def exploration_figure(runs, study):
     fig = go.Figure()
-    series = [("expert", "n_explore_expert", "Expert-guided: expert actions", "solid"),
-              ("expert", "n_explore_random", "Expert-guided: random actions", "dot"),
-              ("baseline", "n_explore_random", "Random: random actions", "dot")]
+    series = [("expert", "n_explore_expert", "Expert actions: expert", "solid"),
+              ("expert", "n_explore_random", "Expert actions: random", "dot"),
+              ("zone", "n_explore_expert", "Expert zone: in the zone", "solid"),
+              ("zone", "n_explore_random", "Expert zone: random", "dot"),
+              ("baseline", "n_explore_random", "At random: random", "dot")]
     for variant, column, label, dash in series:
         frames = [read_csv(r, "windows.csv") for r in runs_of(runs, study, variant)]
         frames = [f for f in frames if not f.empty]
@@ -287,7 +293,7 @@ def grid_figure(grid, snap, height=430):
     if zone:
         subs = sorted(zone)
         fig.add_trace(go.Scatter(x=xs[subs], y=ys[subs], mode="markers", name="Expert zone",
-                                 marker=dict(size=40, color="rgba(0,184,148,0.18)",
+                                 marker=dict(size=40, color="rgba(102,102,102,0.14)",
                                              line=dict(color=ZONE_COLOR, width=3)),
                                  hoverinfo="text", hovertext=[f"substation {s}: expert zone" for s in subs]))
     others = [s for s in range(grid["n_sub"]) if s not in action]
@@ -330,10 +336,16 @@ def decision_card(snap):
     outcome = "game over" if snap.get("done") and after is None else f"{after:.0%}" if after is not None else "?"
     zone_from = {"query": "queried for this decision", "shadow": "computed for the display only"}.get(
         snap.get("zone_from"), "not computed")
+    source = snap["source"]
+    if source == "explore_expert" and snap.get("guide") == "zone":
+        source = "explore_zone"
+    decision = SOURCE_LABEL.get(source, source)
+    if snap.get("explore_candidates"):
+        decision += f" (among {snap['explore_candidates']} actions)"
     items = [
         ("Training step", f"{snap['step']:,} (episode {snap['episode']:,})"),
         ("Scenario", f"{snap.get('chronic')}, time step {snap['t']}"),
-        ("Decision", SOURCE_LABEL.get(snap["source"], snap["source"])),
+        ("Decision", decision),
         ("Action", action),
         ("Max line load", f"{before:.0%} → {outcome}" if before is not None else outcome),
         ("Expert zone", f"{', '.join(map(str, snap['zone'])) or 'none'} ({zone_from})"),
@@ -355,12 +367,12 @@ def make_app(root):
     runs0, studies0 = studies()
 
     def side(variant):
-        return dbc.Col([
+        return dbc.Col(id=f"col-{variant}", children=[
             html.H5(VARIANT_LABEL[variant], style={"color": TEXT, "borderLeft": f"6px solid {VARIANT_COLOR[variant]}",
                                                     "paddingLeft": "8px"}),
             dcc.Graph(id=f"grid-{variant}", config={"displayModeBar": False}),
             html.Div(id=f"card-{variant}"),
-        ], md=6)
+        ], md=True)
 
     filters = dbc.Row([
         dbc.Col([dbc.Label("Study", className="small text-muted mb-0"),
@@ -381,10 +393,11 @@ def make_app(root):
 
     app.layout = dbc.Container([
         html.H3("DeepQExpert: does exploring with the expert make the training converge faster?", className="mt-3"),
-        html.P(["Two trainings of the same agent on the same scenarios and seeds. When it explores on a stressed grid, ",
-                html.B("the expert-guided agent"), " takes with probability ε₂ an action proposed by ExpertOp4Grid; ",
-                html.B("the random agent"), " always takes a random action. ", html.Span(id="study-info")],
-               className="text-muted"),
+        html.P(["Trainings of the same agent on the same scenarios and seeds. When it explores on a stressed grid, "
+                "with probability ε₂, ", html.B("the expert-actions agent"), " takes an action proposed by ExpertOp4Grid "
+                "and ", html.B("the expert-zone agent"), " a random action among those that change one of the "
+                "substations ranked first by the expert; ", html.B("the random agent"),
+                " always takes a random action. ", html.Span(id="study-info")], className="text-muted"),
         filters,
         dbc.Row(id="tiles", className="g-3 mb-2"),
         html.H5("Convergence", className="mt-2"),
@@ -407,7 +420,7 @@ def make_app(root):
         ], className="align-items-center mb-2"),
         html.P("Each side shows the last recorded decision of its agent up to the selected training step.",
                className="small text-muted"),
-        dbc.Row([side("expert"), side("baseline")]),
+        dbc.Row([side(v) for v in VARIANTS]),
         dcc.Interval(id="timer", interval=700, disabled=True),
         dcc.Interval(id="refresh", interval=60_000),
         html.Div(className="mb-5"),
@@ -420,13 +433,15 @@ def make_app(root):
         return names, current if current in names else (names[0] if names else None)
 
     @app.callback(Output("seed", "options"), Output("seed", "value"), Output("step", "max"), Output("step", "marks"),
-                  Output("study-info", "children"), Input("study", "value"), State("seed", "value"))
+                  Output("study-info", "children"), *[Output(f"col-{v}", "style") for v in VARIANTS],
+                  Input("study", "value"), State("seed", "value"))
     def select_study(study, current_seed):
         runs, _ = studies()
         selected = [r for r in runs.values() if r.get("study") == study]
         seeds = sorted({r["seed"] for r in selected})
-        both = [s for s in seeds if all(any(r["seed"] == s and r["variant"] == v for r in selected) for v in VARIANTS)]
-        options = [{"label": f"seed {s}" + ("" if s in both else " (one variant only)"), "value": s} for s in seeds]
+        present = [v for v in VARIANTS if any(r["variant"] == v for r in selected)]
+        both = [s for s in seeds if all(any(r["seed"] == s and r["variant"] == v for r in selected) for v in present)]
+        options = [{"label": f"seed {s}" + ("" if s in both else " (some variants missing)"), "value": s} for s in seeds]
         seed = current_seed if current_seed in seeds else (both or seeds or [None])[0]
         iterations = max([r.get("iterations") or 1 for r in selected] + [1])
         marks = {int(m): f"{int(m) // 1000}k" for m in np.linspace(0, iterations, 7)}
@@ -434,7 +449,8 @@ def make_app(root):
         info = f"{len(selected)} runs, {iterations:,} training steps each."
         if unfinished:
             info += f" Not finished: {', '.join(unfinished)}."
-        return options, seed, iterations, marks, info
+        styles = [{} if v in present or not present else {"display": "none"} for v in VARIANTS]
+        return (options, seed, iterations, marks, info, *styles)
 
     @app.callback(Output("convergence", "figure"), Output("exploration", "figure"), Output("zone", "figure"),
                   Output("tiles", "children"), Input("study", "value"), Input("x-axis", "value"),
@@ -464,11 +480,11 @@ def make_app(root):
             body = [html.Div(VARIANT_LABEL[variant], className="small text-muted"),
                     html.Div([html.Span(final, className="fs-3 fw-semibold"),
                               html.Span(f"{spread} steps survived at the last evaluation", className="small ms-1")]),
-                    html.Div(f"{np.mean(experts):,.0f} expert explorations per run · "
+                    html.Div(f"{np.mean(experts):,.0f} explorations guided by the expert per run · "
                              f"{np.mean(hours):.1f} h of training per run" if experts else "",
                              className="small text-muted")]
             cols.append(dbc.Col(dbc.Card(dbc.CardBody(body), style={
-                "borderTop": f"4px solid {VARIANT_COLOR[variant]}"}), md=6))
+                "borderTop": f"4px solid {VARIANT_COLOR[variant]}"}, className="h-100"), md=True))
         return cols
 
     @app.callback(Output("convergence", "figure", allow_duplicate=True), Input("step", "value"),

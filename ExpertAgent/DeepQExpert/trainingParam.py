@@ -22,14 +22,20 @@ class TrainingParamCustom(TrainingParam):
     - ``expert_min_relief``: when no line is overloaded (all ``rho < 1``), ExpertOp4Grid cannot score its
       candidate actions (its score needs an overload). An expert candidate is then kept if, in simulation, it
       lowers the maximum ``rho`` of the grid by at least this value, without game over nor new overload.
+    - ``expert_exploration``: what the agent explores when it follows the expert. ``"actions"``: one of the actions
+      proposed by the expert. ``"zone"``: a random action among all the actions of the agent that change a
+      substation of the zone studied by the expert (its zone of interest).
+    - ``expert_zone_size``: with ``expert_exploration = "zone"``, only the ``expert_zone_size`` substations ranked
+      first by the expert are kept in the zone (all of them if 0).
     """
     _tol_float_equal = float(1e-8)
+    EXPERT_EXPLORATIONS = ("actions", "zone")
 
     _int_attr = ["buffer_size", "minibatch_size", "step_for_final_epsilon",
                  "min_observation", "last_step", "num_frames", "update_freq",
                  "min_iter", "max_iter", "update_tensorboard_freq", "save_model_each", "_update_nb_iter",
                  "step_increase_nb_iter", "min_observe", "sample_one_random_action_begin",
-                 "step_for_final_epsilon2"]
+                 "step_for_final_epsilon2", "expert_zone_size"]
 
     _float_attr = ["_final_epsilon", "_initial_epsilon", "_final_epsilon2", "_initial_epsilon2",
                    "lr", "lr_decay_steps", "lr_decay_rate", "discount_factor", "tau", "oversampling_rate",
@@ -77,6 +83,8 @@ class TrainingParamCustom(TrainingParam):
                  step_for_final_epsilon2=None,
                  expert_rho_threshold=0.99,
                  expert_min_relief=0.05,
+                 expert_exploration="actions",
+                 expert_zone_size=0,
                  ):
         super().__init__(buffer_size,minibatch_size,step_for_final_epsilon, min_observation, final_epsilon, initial_epsilon, lr, lr_decay_steps, lr_decay_rate, \
                          num_frames, discount_factor, tau, update_freq, min_iter, max_iter, update_nb_iter, step_increase_nb_iter, update_tensorboard_freq, \
@@ -87,7 +95,24 @@ class TrainingParamCustom(TrainingParam):
         self.step_for_final_epsilon2 = None if step_for_final_epsilon2 is None else int(step_for_final_epsilon2)
         self.expert_rho_threshold = float(expert_rho_threshold)
         self.expert_min_relief = float(expert_min_relief)
+        self.expert_exploration = expert_exploration
+        self.expert_zone_size = int(expert_zone_size)
         self._compute_exp_facto2()
+
+    @property
+    def expert_exploration(self):
+        return self._expert_exploration
+
+    @expert_exploration.setter
+    def expert_exploration(self, value):
+        if value not in self.EXPERT_EXPLORATIONS:
+            raise ValueError(f"expert_exploration should be one of {self.EXPERT_EXPLORATIONS}, not {value!r}")
+        self._expert_exploration = value
+
+    def to_dict(self):
+        res = super().to_dict()
+        res["expert_exploration"] = self.expert_exploration
+        return res
 
     @property
     def final_epsilon2(self):
@@ -147,6 +172,8 @@ class TrainingParamCustom(TrainingParam):
         for attr_nm in TrainingParamCustom._float_attr:
             if attr_nm in tmp:
                 setattr(res, attr_nm, None if tmp[attr_nm] is None else float(tmp[attr_nm]))
+        if tmp.get("expert_exploration") is not None:
+            res.expert_exploration = tmp["expert_exploration"]
         res.update_nb_iter = res._update_nb_iter
         res.initial_epsilon = res._initial_epsilon
         res._compute_exp_facto()

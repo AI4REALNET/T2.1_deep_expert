@@ -1,14 +1,15 @@
 # DeepQExpert training dashboard: exploring with the expert vs. at random
 
-This demo compares two trainings of the DeepQExpert agent on `l2rpn_case14_sandbox`:
+This demo compares trainings of the DeepQExpert agent on `l2rpn_case14_sandbox` that only differ by how they explore:
 
-| Variant | When the agent explores (probability $\varepsilon$) and the grid is stressed |
-|---|---|
-| `expert` | with probability $\varepsilon_2$ it takes one of the actions proposed by the expert ([ExpertOp4Grid](https://github.com/Mleyliabadi/ExpertOp4Grid)), else a random action |
-| `baseline` | it takes a random action of the whole action space ($\varepsilon_2 = 0$: the expert is never queried) |
+| Variant | When the agent explores (probability $\varepsilon$) and the grid is stressed | Explored among (case14) |
+|---|---|---|
+| `expert` | with probability $\varepsilon_2$, one of the actions proposed by the expert ([ExpertOp4Grid](https://github.com/Mleyliabadi/ExpertOp4Grid)), else a random action | ~10 actions |
+| `zone` | with probability $\varepsilon_2$, a random action among those that change one of the 2 substations ranked first by the expert, else a random action | ~57 actions |
+| `baseline` | a random action of the whole action space ($\varepsilon_2 = 0$: the expert is never queried) | 179 actions |
 
 Everything else is identical: network, training parameters, scenarios and seeds. With the same seed the random draws
-are the same in both variants, so two runs only differ from the first time the expert acts.
+are the same in all variants, so two runs only differ from the first time the expert acts.
 
 The runs are trained without display (on a HPC cluster for instance), recorded on disk, and replayed afterwards in the
 dashboard.
@@ -33,8 +34,16 @@ At each training step:
     simulated, it lowers the maximum $\rho$ of the grid by at least `expert_min_relief` (0.05) without game over nor
     new overload (rule `preventive`).
 
-The actions of the expert are those of the action space of the agent (179 topological actions on case14), so both
+The actions of the expert are those of the action space of the agent (179 topological actions on case14), so all
 variants choose in the same set: the expert only changes *which* actions are tried while exploring.
+
+**The `zone` variant** follows the zone of the expert rather than its actions. The expert is queried in the same way,
+and the zone is made of the substations it studies, in the order AlphaDeesp ranks them (most promising first). Only the
+`--expert_zone_size` first ones are kept (2 by default, 0 for all): the whole zone is about 5 of the 14 substations,
+but it usually contains the largest ones and covers about 55% of the actions, almost a random exploration. With the 2
+first substations, the agent explores about 32% of the actions, which contain an action of the expert in 94% of the
+states (measured at a 0.8 threshold). As the zone does not depend on the score of the expert, it is also defined
+when no line is overloaded.
 
 ### Changes to the agent made for this comparison
 
@@ -70,8 +79,9 @@ Each call trains one agent and writes it in `local_data/l2rpn_case14_sandbox/Dee
 | `--iterations` | 1000000 | training steps, as the released model |
 | `--study` | `demo` | prefix of the run names, to keep several comparisons apart |
 | `--expert_rho_threshold` | 0.99 | the expert is queried when a line is loaded at this value or more |
-| `--initial_epsilon2`, `--final_epsilon2` | 0.6, 0.3 | slow decay of $\varepsilon_2$ (expert variant) |
-| `--step_for_final_epsilon` | 100000 | steps for $\varepsilon$ to reach its final value (both variants) |
+| `--initial_epsilon2`, `--final_epsilon2` | 0.6, 0.3 | slow decay of $\varepsilon_2$ (expert and zone variants) |
+| `--expert_zone_size` | 2 | substations ranked first by the expert kept in the zone (zone variant, 0 for all) |
+| `--step_for_final_epsilon` | 100000 | steps for $\varepsilon$ to reach its final value (all variants) |
 | `--eval_every` | 20000 | steps between two evaluations of the greedy policy |
 | `--snapshot_every` | 250 | steps between two sampled decisions (see below) |
 
@@ -93,14 +103,22 @@ Each call trains one agent and writes it in `local_data/l2rpn_case14_sandbox/Dee
    ```bash
    python demo/training_dashboard/run_training.py --variant expert --seed 0 --study test --iterations 2000 --eval_every 1000
    ```
-4. **Submit** the 10 trainings (2 variants × 5 seeds) as a job array, after adapting the `#SBATCH` lines of
-   [`slurm_train.sh`](slurm_train.sh) (partition, account, time) and the activation of your python environment:
+4. **Submit** the 15 trainings (3 variants × 5 seeds) as a job array, after adapting the `#SBATCH` lines of
+   [`slurm_train.sh`](slurm_train.sh) (partition, qos, time) and the activation of your python environment.
+   Options given after the script go to every run:
    ```bash
    mkdir -p slurm_logs
-   sbatch demo/training_dashboard/slurm_train.sh
+   sbatch demo/training_dashboard/slurm_train.sh --expert_rho_threshold 0.8 --study demo80
    ```
-   Options given after the script go to every run, for instance
-   `sbatch demo/training_dashboard/slurm_train.sh --expert_rho_threshold 0.8 --study demo80`.
+   To train only some variants, set `VARIANTS` and an `--array` of (number of variants × 5) tasks, for instance
+   to add the zone variant to a study trained before it existed:
+   ```bash
+   VARIANTS="zone" sbatch --array=0-4 demo/training_dashboard/slurm_train.sh --expert_rho_threshold 0.8 --study demo80
+   ```
+   A longer exploration phase, the same for all the variants:
+   ```bash
+   sbatch demo/training_dashboard/slurm_train.sh --expert_rho_threshold 0.8 --step_for_final_epsilon 300000 --study demo80_long
+   ```
    Each run prints one line every 1000 steps in `slurm_logs/`, and `run.json` gives its status
    (`running`, `finished` or `failed: ...`).
 
@@ -132,7 +150,7 @@ A run cannot be resumed: if a job reaches its time limit, train it again with `-
 | `eval_do_nothing.csv` | the same for "do nothing", as reference |
 | `model/`, `logs/` | the trained network and the tensorboard logs |
 
-A decision is recorded at every exploration of an expert action (`"reason": "expert"`), and, in both variants, at the
+A decision is recorded at every exploration guided by the expert (`"reason": "expert"`), and, in all variants, at the
 first stressed step every `--snapshot_every` steps (`"reason": "sample"`): the sampled decisions are the ones to
 compare between variants. Their zone of interest is the one the expert computed for the decision when it was
 queried, else it is computed for the snapshot only (`"zone_from": "shadow"`), without changing the training.
@@ -155,8 +173,8 @@ them by study. It rereads the files every minute, so it can also follow runs sti
 - **Convergence**: steps survived by the greedy policy along the training, mean over the seeds with the min–max band,
   "do nothing" as reference. Against training steps, or training time: the expert costs computation time, and the
   comparison should hold on both.
-- **How the agents explore**: explorations per 1000 steps, expert and random.
+- **How the agents explore**: explorations per 1000 steps, guided by the expert or random, per variant.
 - **Does the learned policy act where the expert would?**: share of the sampled greedy decisions on a stressed grid
   whose action changes a substation of the expert zone.
-- **Replay**: for one seed, the two agents side by side at the training step of the slider (▶ to play): the grid
+- **Replay**: for one seed, the agents of the study side by side at the training step of the slider (▶ to play): the grid
   with the line loads, the expert zone and the substations changed by the agent, and how the action was chosen.

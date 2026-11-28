@@ -5,9 +5,11 @@ One call trains one agent (one variant, one seed):
 
 - ``--variant expert``: when it explores and the grid is stressed, the agent takes an action proposed by the expert
   (ExpertOp4Grid) with probability ``epsilon2``;
+- ``--variant zone``: the same, but the agent takes a random action among all its actions that change a substation
+  of the zone studied by the expert;
 - ``--variant baseline``: the same agent with ``epsilon2 = 0``, it explores at random in the whole action space.
 
-Everything else (network, training parameters, scenarios, seed) is the same for both variants. Example::
+Everything else (network, training parameters, scenarios, seed) is the same for all variants. Example::
 
     python demo/training_dashboard/run_training.py --variant expert --seed 0
     python demo/training_dashboard/run_training.py --variant baseline --seed 0
@@ -33,7 +35,7 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 DEFAULT_ENV = "l2rpn_case14_sandbox"
 # the training scenarios of ExpertAgent/DeepQExpert/train.py
 TRAIN_FILTER = {"l2rpn_case14_sandbox": r".*((03)|(72)|(57))$", "ai4realnet_small": r".*(_1)$"}
-VARIANTS = ("expert", "baseline")
+VARIANTS = ("expert", "zone", "baseline")
 
 
 def parse_args(argv=None):
@@ -50,17 +52,19 @@ def parse_args(argv=None):
                         help="training steps (1M as the released model)")
     parser.add_argument("--overwrite", action="store_true", help="replace an existing run of the same name")
 
-    exploration = parser.add_argument_group("exploration (same for both variants, except epsilon2)")
+    exploration = parser.add_argument_group("exploration (same for all variants, except epsilon2 for the baseline)")
     exploration.add_argument("--initial_epsilon", type=float, default=0.4)
     exploration.add_argument("--final_epsilon", type=float, default=1. / (2 * 7 * 288.))
     exploration.add_argument("--step_for_final_epsilon", type=int, default=100_000)
-    exploration.add_argument("--initial_epsilon2", type=float, default=0.6, help="expert variant only")
+    exploration.add_argument("--initial_epsilon2", type=float, default=0.6, help="expert and zone variants only")
     exploration.add_argument("--final_epsilon2", type=float, default=0.3,
-                             help="expert variant only: close to initial_epsilon2 for a slow decay")
+                             help="expert and zone variants: close to initial_epsilon2 for a slow decay")
     exploration.add_argument("--step_for_final_epsilon2", type=int, default=None,
-                             help="expert variant only, default: --iterations")
+                             help="expert and zone variants, default: --iterations")
     exploration.add_argument("--expert_rho_threshold", type=float, default=0.99,
                              help="the expert is queried when a line is loaded at this value or more")
+    exploration.add_argument("--expert_zone_size", type=int, default=2,
+                             help="zone variant: substations ranked first by the expert kept in the zone (0: all)")
     exploration.add_argument("--expert_min_relief", type=float, default=0.05,
                              help="without overload, an expert action is kept if it lowers the max rho by this value")
 
@@ -164,7 +168,7 @@ def main(argv=None):
 
     env, eval_env, env_path, train_chronics, eval_chronics = make_envs(args)
 
-    expert = args.variant == "expert"
+    expert = args.variant in ("expert", "zone")
     tp = TrainingParamCustom()
     # same training parameters as ExpertAgent/DeepQExpert/train.py
     tp.lr = 1e-4
@@ -189,6 +193,8 @@ def main(argv=None):
     tp.step_for_final_epsilon2 = args.step_for_final_epsilon2 or args.iterations
     tp.expert_rho_threshold = args.expert_rho_threshold
     tp.expert_min_relief = args.expert_min_relief
+    tp.expert_exploration = "zone" if args.variant == "zone" else "actions"
+    tp.expert_zone_size = args.expert_zone_size
 
     li_attr_obs_X = ["rho"]
     kwargs_archi = {"observation_size": DeepQ_NNParam.get_obs_size(env, li_attr_obs_X),

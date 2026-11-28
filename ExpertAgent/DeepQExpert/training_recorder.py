@@ -175,7 +175,7 @@ class TrainingRecorder:
         win["n_overloaded"] += int(rho.max() > 1.)
         if expert is not None:
             win["expert_queries"] += 1
-            win["expert_queries_with_actions"] += int(bool(expert["action_ids"]))
+            win["expert_queries_with_actions"] += int(bool(expert.get("explore_ids", expert["action_ids"])))
             win["expert_overload"] += int(expert["rule"] == "overload")
             win["expert_preventive"] += int(expert["rule"] == "preventive")
             win["expert_errors"] += int(expert["error"] is not None)
@@ -209,9 +209,12 @@ class TrainingRecorder:
             "q_max": decision.get("q_max"), "q_chosen": decision.get("q_chosen"),
             "zone_from": zone_from,
             "zone": list(info["zone"]) if info else [],
+            "zone_ranked": list(info.get("zone_ranked", [])) if info else [],
             "rule": info["rule"] if info else None,
             "ltc": list(info["ltc"]) if info else [],
             "expert_actions": [int(a) for a in info["action_ids"]] if info else [],
+            "guide": getattr(agent._training_param, "expert_exploration", "actions"),
+            "explore_candidates": len(info["explore_ids"]) if info and "explore_ids" in info else None,
             "expert_error": info["error"] if info else None,
             "_line_status": np.array(obs.line_status),
         }

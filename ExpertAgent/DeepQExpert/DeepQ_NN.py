@@ -55,6 +55,7 @@ class DeepQ_NN(BaseDeepQ):
         self._action_dict = {}
         self._all_actions = []
         self._expert_errors = 0
+        self._action_subs = None
         self.last_decision = {"source": "exploit", "expert": None}
         # for ExpertOp4Grid
         self.config_parser = configparser.ConfigParser()
@@ -103,9 +104,10 @@ class DeepQ_NN(BaseDeepQ):
 
         - with probability ``1 - epsilon``: the action of highest Q-value (exploitation);
         - with probability ``epsilon`` the agent explores. If the grid is stressed (see
-          :attr:`TrainingParamCustom.expert_rho_threshold`), with probability ``epsilon2`` it takes at random one of
-          the actions proposed by the expert (ExpertOp4Grid). Else, or if the expert has nothing to propose, it takes
-          a random action of the whole action space.
+          :attr:`TrainingParamCustom.expert_rho_threshold`), with probability ``epsilon2`` it follows the expert
+          (ExpertOp4Grid): it takes at random one of the actions proposed by the expert, or, with
+          ``expert_exploration = "zone"``, one of the actions that change a substation of the zone studied by the
+          expert. Else, or if the expert has nothing to propose, it takes a random action of the whole action space.
 
         ``epsilon2 = 0`` gives a standard DQN, which never queries the expert. The random draws are the same with and
         without the expert, so that two agents trained with the same seed only differ when the expert acts.
@@ -137,8 +139,10 @@ class DeepQ_NN(BaseDeepQ):
                 if rand_val < epsilon2 and self.is_stressed(obs):
                     # Explore the expert agent actions
                     expert = self.get_expert_knowledge(env, obs)
-                if expert is not None and expert["action_ids"]:
-                    opt_policy = np.array([np.random.choice(expert["action_ids"])])
+                if expert is not None:
+                    expert["explore_ids"] = self._expert_explore_ids(expert)
+                if expert is not None and expert["explore_ids"]:
+                    opt_policy = np.array([np.random.choice(expert["explore_ids"])])
                     self._explore_expert_num += 1
                     self.last_decision = {"source": "explore_expert", "expert": expert}
                 else:
@@ -150,6 +154,26 @@ class DeepQ_NN(BaseDeepQ):
         self.last_decision["q_max"] = q_max
         self.last_decision["q_chosen"] = float(q_actions[0, opt_policy[0]])
         return opt_policy, q_actions[0, opt_policy]
+
+    def _expert_explore_ids(self, expert):
+        """The actions among which the agent explores when it follows the expert"""
+        if getattr(self._training_param, "expert_exploration", "actions") == "zone":
+            size = int(getattr(self._training_param, "expert_zone_size", 0) or 0)
+            zone = expert["zone_ranked"][:size] if size > 0 else expert["zone"]
+            return self.zone_action_ids(zone)
+        return list(expert["action_ids"])
+
+    def zone_action_ids(self, zone):
+        """Ids of the actions of the agent that change at least one substation of ``zone`` (do nothing excluded)"""
+        if not zone:
+            return []
+        if self._action_subs is None or len(self._action_subs) != len(self._all_actions):
+            self._action_subs = []
+            for action in self._all_actions:
+                _, subs = action.get_topological_impact()
+                self._action_subs.append(frozenset(int(s) for s in np.where(subs)[0]))
+        zone = set(zone)
+        return [i for i, subs in enumerate(self._action_subs) if subs & zone]
 
     def is_stressed(self, obs):
         """Whether the expert can be queried: a line is loaded at ``expert_rho_threshold`` or more"""
@@ -173,13 +197,14 @@ class DeepQ_NN(BaseDeepQ):
 
         - ``action_ids``: the ids of the kept actions in the action space of the agent;
         - ``zone``: the substations studied by the expert (its "zone of interest");
+        - ``zone_ranked``: the same, in the order of the expert (most promising first);
         - ``rule``, ``ltc`` (the lines given to the expert), ``n_candidates``, ``n_kept`` (kept actions, some may be
           missing from the action space of the agent), ``time`` (seconds) and ``error`` (None if no error).
 
         The global numpy random state is restored afterwards, the expert does not change the random draws of the
         training. ExpertOp4Grid writes csv files in the current directory and prints a lot: its prints are hidden.
         """
-        res = {"action_ids": [], "zone": [], "rule": None, "ltc": [], "n_candidates": 0, "n_kept": 0,
+        res = {"action_ids": [], "zone": [], "zone_ranked": [], "rule": None, "ltc": [], "n_candidates": 0, "n_kept": 0,
                "time": 0., "error": None}
         rho = np.asarray(obs.rho, dtype=float)
         if rho.max() < self._training_param.expert_rho_threshold:
@@ -218,6 +243,8 @@ class DeepQ_NN(BaseDeepQ):
 
             zone = pd.to_numeric(expert_system_results["Substation ID"], errors="coerce").dropna()
             res["zone"] = sorted({int(s) for s in zone if 0 <= s < obs.n_sub})
+            # the substations come in the order AlphaDeesp ranked them
+            res["zone_ranked"] = list(dict.fromkeys(int(s) for s in zone if 0 <= s < obs.n_sub))
             res["n_candidates"] = int(expert_system_results.shape[0])
 
             if res["rule"] == "overload":
