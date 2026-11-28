@@ -1,19 +1,41 @@
+import os
+import json
 import numpy as np
 from l2rpn_baselines.utils.trainingParam import TrainingParam
 
 
 class TrainingParamCustom(TrainingParam):
+    """Training parameters of :class:`DeepQExpert`.
+
+    On top of the ones of :class:`l2rpn_baselines.utils.TrainingParam`, they control the exploration guided by
+    the expert (ExpertOp4Grid). When the agent explores (probability ``epsilon``) and the grid is stressed (a line
+    is loaded at ``expert_rho_threshold`` or more), it takes one of the expert actions with probability
+    ``epsilon2``, else a random action of the whole action space.
+
+    - ``initial_epsilon2`` / ``final_epsilon2`` / ``step_for_final_epsilon2``: ``epsilon2`` decreases
+      exponentially from ``initial_epsilon2`` to ``final_epsilon2`` in ``step_for_final_epsilon2`` training
+      steps (``step_for_final_epsilon`` if None), and stays at ``final_epsilon2`` afterwards. A
+      ``final_epsilon2`` close to ``initial_epsilon2`` gives a slow decay. ``initial_epsilon2 = 0`` never
+      queries the expert: the agent then explores like a standard DQN.
+    - ``expert_rho_threshold``: the expert is queried when a line is loaded at this value or more. Below 1, the
+      lines between this threshold and 1 are not overloaded yet: see ``expert_min_relief``.
+    - ``expert_min_relief``: when no line is overloaded (all ``rho < 1``), ExpertOp4Grid cannot score its
+      candidate actions (its score needs an overload). An expert candidate is then kept if, in simulation, it
+      lowers the maximum ``rho`` of the grid by at least this value, without game over nor new overload.
+    """
     _tol_float_equal = float(1e-8)
 
     _int_attr = ["buffer_size", "minibatch_size", "step_for_final_epsilon",
                  "min_observation", "last_step", "num_frames", "update_freq",
                  "min_iter", "max_iter", "update_tensorboard_freq", "save_model_each", "_update_nb_iter",
-                 "step_increase_nb_iter", "min_observe", "sample_one_random_action_begin"]
-    
-    _float_attr = ["_final_epsilon", "_initial_epsilon", "_final_epsilon2", "_initial_epsilon2", 
+                 "step_increase_nb_iter", "min_observe", "sample_one_random_action_begin",
+                 "step_for_final_epsilon2"]
+
+    _float_attr = ["_final_epsilon", "_initial_epsilon", "_final_epsilon2", "_initial_epsilon2",
                    "lr", "lr_decay_steps", "lr_decay_rate", "discount_factor", "tau", "oversampling_rate",
-                   "max_global_norm_grad", "max_value_grad", "max_loss"]
-    
+                   "max_global_norm_grad", "max_value_grad", "max_loss",
+                   "expert_rho_threshold", "expert_min_relief"]
+
     def __init__(self,
                  buffer_size=40000,
                  minibatch_size=64,
@@ -50,15 +72,23 @@ class TrainingParamCustom(TrainingParam):
                  # is made
                  # it's recommended to have "min_observe" to be larger that this (this is an int)
                  sample_one_random_action_begin=None,
+
+                 # exploration guided by the expert, see the class documentation
+                 step_for_final_epsilon2=None,
+                 expert_rho_threshold=0.99,
+                 expert_min_relief=0.05,
                  ):
         super().__init__(buffer_size,minibatch_size,step_for_final_epsilon, min_observation, final_epsilon, initial_epsilon, lr, lr_decay_steps, lr_decay_rate, \
                          num_frames, discount_factor, tau, update_freq, min_iter, max_iter, update_nb_iter, step_increase_nb_iter, update_tensorboard_freq, \
                          save_model_each, random_sample_datetime_start, oversampling_rate, max_global_norm_grad, max_value_grad, max_loss, min_observe, sample_one_random_action_begin)
-        
+
         self._final_epsilon2 = float(final_epsilon2)
         self._initial_epsilon2 = float(initial_epsilon2)
+        self.step_for_final_epsilon2 = None if step_for_final_epsilon2 is None else int(step_for_final_epsilon2)
+        self.expert_rho_threshold = float(expert_rho_threshold)
+        self.expert_min_relief = float(expert_min_relief)
         self._compute_exp_facto2()
-        
+
     @property
     def final_epsilon2(self):
         return self._final_epsilon2
@@ -76,24 +106,58 @@ class TrainingParamCustom(TrainingParam):
     def initial_epsilon2(self, initial_epsilon2):
         self._initial_epsilon2 = initial_epsilon2
         self._compute_exp_facto2()
-        
+
     def _compute_exp_facto2(self):
-        if self.final_epsilon2 is not None and self.initial_epsilon2 is not None and self.final_epsilon2 > 0:
+        if self.final_epsilon2 is not None and self.initial_epsilon2 is not None \
+                and self.final_epsilon2 > 0 and self.initial_epsilon2 > 0:
             self._exp_facto2 = np.log(self.initial_epsilon2/self.final_epsilon2)
         else:
-            # TODO
-            self._exp_facto2 = 1        
-            
+            # initial_epsilon2 = 0: the expert is never used, the decay does not matter
+            self._exp_facto2 = 1.
+
+    def _steps_epsilon2(self):
+        return self.step_for_final_epsilon2 if self.step_for_final_epsilon2 is not None \
+            else self.step_for_final_epsilon
+
     def get_next_epsilon2(self, current_step):
-        """get the next epsilon for the e greedy exploration"""
-        self.tell_step(current_step)
-        if self.step_for_final_epsilon is None or self.initial_epsilon2 is None \
+        """get epsilon2: the probability to explore an expert action rather than a random one,
+        when the agent explores and the grid is stressed"""
+        nb_steps = self._steps_epsilon2()
+        if nb_steps is None or self.initial_epsilon2 is None \
                 or self._exp_facto2 is None or self.final_epsilon2 is None:
             res = 0.
+        elif self.initial_epsilon2 <= 0.:
+            res = 0.
+        elif current_step > nb_steps:
+            res = self.final_epsilon2
         else:
-            if current_step > self.step_for_final_epsilon:
-                res = self.final_epsilon2
-            else:
-                # exponential decrease
-                res = self.initial_epsilon2 * np.exp(- (current_step / self.step_for_final_epsilon) * self._exp_facto2)
+            # exponential decrease
+            res = self.initial_epsilon2 * np.exp(- (current_step / nb_steps) * self._exp_facto2)
+        return float(res)
+
+    @staticmethod
+    def from_dict(tmp):
+        """initialize this instance from a dictionary (the base class would lose the attributes of this one)"""
+        if not isinstance(tmp, dict):
+            raise RuntimeError("TrainingParam from dict must be called with a dictionary, and not {}".format(tmp))
+        res = TrainingParamCustom()
+        for attr_nm in TrainingParamCustom._int_attr:
+            if attr_nm in tmp:
+                setattr(res, attr_nm, None if tmp[attr_nm] is None else int(tmp[attr_nm]))
+        for attr_nm in TrainingParamCustom._float_attr:
+            if attr_nm in tmp:
+                setattr(res, attr_nm, None if tmp[attr_nm] is None else float(tmp[attr_nm]))
+        res.update_nb_iter = res._update_nb_iter
+        res.initial_epsilon = res._initial_epsilon
+        res._compute_exp_facto()
+        res._compute_exp_facto2()
         return res
+
+    @staticmethod
+    def from_json(json_path):
+        """initialize this instance from a json"""
+        if not os.path.exists(json_path):
+            raise FileNotFoundError("No path are located at \"{}\"".format(json_path))
+        with open(json_path, "r") as f:
+            dict_ = json.load(f)
+        return TrainingParamCustom.from_dict(dict_)

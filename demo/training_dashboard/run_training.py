@@ -1,0 +1,258 @@
+"""Train one DeepQExpert agent and record its training, to compare the exploration guided by the expert with a
+standard exploration in the training dashboard.
+
+One call trains one agent (one variant, one seed):
+
+- ``--variant expert``: when it explores and the grid is stressed, the agent takes an action proposed by the expert
+  (ExpertOp4Grid) with probability ``epsilon2``;
+- ``--variant baseline``: the same agent with ``epsilon2 = 0``, it explores at random in the whole action space.
+
+Everything else (network, training parameters, scenarios, seed) is the same for both variants. Example::
+
+    python demo/training_dashboard/run_training.py --variant expert --seed 0
+    python demo/training_dashboard/run_training.py --variant baseline --seed 0
+
+The run is written in ``local_data/l2rpn_case14_sandbox/DeepQExpert/<study>_<variant>_s<seed>/`` (``run.json``,
+recordings, ``model/``, ``logs/``). See demo/training_dashboard/README.md, also to run it on a HPC cluster.
+"""
+import os
+import re
+import sys
+import json
+import time
+import random
+import argparse
+import platform
+import subprocess
+import warnings
+from datetime import datetime, timezone
+
+warnings.filterwarnings("ignore")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
+DEFAULT_ENV = "l2rpn_case14_sandbox"
+# the training scenarios of ExpertAgent/DeepQExpert/train.py
+TRAIN_FILTER = {"l2rpn_case14_sandbox": r".*((03)|(72)|(57))$", "ai4realnet_small": r".*(_1)$"}
+VARIANTS = ("expert", "baseline")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                     formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--variant", choices=VARIANTS, required=True)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--study", default="demo", help="prefix of the run names, to group the runs of a comparison")
+    parser.add_argument("--run_name", default=None, help="default: <study>_<variant>_s<seed>")
+    parser.add_argument("--env_name", default=DEFAULT_ENV)
+    parser.add_argument("--data_dir", default=None,
+                        help="folder of the grid2op environments, default: the grid2op one (~/data_grid2op)")
+    parser.add_argument("--iterations", type=int, default=1_000_000,
+                        help="training steps (1M as the released model)")
+    parser.add_argument("--overwrite", action="store_true", help="replace an existing run of the same name")
+
+    exploration = parser.add_argument_group("exploration (same for both variants, except epsilon2)")
+    exploration.add_argument("--initial_epsilon", type=float, default=0.4)
+    exploration.add_argument("--final_epsilon", type=float, default=1. / (2 * 7 * 288.))
+    exploration.add_argument("--step_for_final_epsilon", type=int, default=100_000)
+    exploration.add_argument("--initial_epsilon2", type=float, default=0.6, help="expert variant only")
+    exploration.add_argument("--final_epsilon2", type=float, default=0.3,
+                             help="expert variant only: close to initial_epsilon2 for a slow decay")
+    exploration.add_argument("--step_for_final_epsilon2", type=int, default=None,
+                             help="expert variant only, default: --iterations")
+    exploration.add_argument("--expert_rho_threshold", type=float, default=0.99,
+                             help="the expert is queried when a line is loaded at this value or more")
+    exploration.add_argument("--expert_min_relief", type=float, default=0.05,
+                             help="without overload, an expert action is kept if it lowers the max rho by this value")
+
+    recording = parser.add_argument_group("recording")
+    recording.add_argument("--window", type=int, default=1000, help="steps per row of windows.csv")
+    recording.add_argument("--snapshot_every", type=int, default=250,
+                           help="at most one sampled decision snapshot every this number of steps")
+    recording.add_argument("--snapshot_rho", type=float, default=None,
+                           help="a decision is sampled when a line is loaded at this value or more, "
+                                "default: --expert_rho_threshold")
+    recording.add_argument("--no_shadow", action="store_true",
+                           help="do not compute the expert zone of the snapshots when the expert was not queried")
+    recording.add_argument("--eval_every", type=int, default=20_000, help="0 to disable the greedy evaluations")
+    recording.add_argument("--eval_max_steps", type=int, default=2016, help="steps per evaluation scenario (1 week)")
+    recording.add_argument("--eval_chronics", default=None,
+                           help="comma separated scenarios, default: the first 10 training scenarios")
+    recording.add_argument("--save_model_each", type=int, default=100_000)
+
+    parser.add_argument("--threads", type=int, default=None,
+                        help="CPU threads of tensorflow, default: $SLURM_CPUS_PER_TASK if set")
+    return parser.parse_args(argv)
+
+
+def git_commit(repo_dir):
+    try:
+        out = subprocess.run(["git", "-C", repo_dir, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10)
+        dirty = subprocess.run(["git", "-C", repo_dir, "status", "--porcelain", "--untracked-files=no"],
+                               capture_output=True, text=True, timeout=10)
+        return out.stdout.strip() + ("+dirty" if dirty.stdout.strip() else "") if out.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def make_envs(args):
+    import grid2op
+    from grid2op.Parameters import Parameters
+    from grid2op.Reward import L2RPNReward
+    from grid2op.Chronics import MultifolderWithCache
+    try:
+        from lightsim2grid import LightSimBackend
+        backend_cls = LightSimBackend
+    except ImportError:
+        from grid2op.Backend import PandaPowerBackend
+        backend_cls = PandaPowerBackend
+
+    data_dir = args.data_dir or grid2op.get_current_local_dir()
+    env_path = os.path.join(os.path.abspath(os.path.expanduser(data_dir)), args.env_name)
+    if not os.path.isdir(env_path):
+        raise SystemExit(f"error: environment not found in {env_path} (see --data_dir)")
+
+    param = Parameters()
+    param.NB_TIMESTEP_COOLDOWN_SUB = 2
+    param.NB_TIMESTEP_COOLDOWN_LINE = 2
+
+    env = grid2op.make(env_path, param=param, reward_class=L2RPNReward, backend=backend_cls(),
+                       chronics_class=MultifolderWithCache)
+    env.chronics_handler._set_max_iter(7 * 288)
+    pattern = TRAIN_FILTER.get(args.env_name)
+    if pattern is not None:
+        env.chronics_handler.real_data.set_filter(lambda x: re.match(pattern, x) is not None)
+    env.chronics_handler.real_data.reset()
+    env.seed(args.seed)
+
+    eval_env = grid2op.make(env_path, param=param, reward_class=L2RPNReward, backend=backend_cls())
+    train_chronics = sorted(os.path.basename(p) for p in env.chronics_handler.real_data.subpaths)
+    if args.eval_chronics:
+        eval_chronics = [c.strip() for c in args.eval_chronics.split(",") if c.strip()]
+    else:
+        eval_chronics = train_chronics[:10]
+    return env, eval_env, env_path, train_chronics, eval_chronics
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    run_name = args.run_name or f"{args.study}_{args.variant}_s{args.seed}"
+    threads = args.threads or (int(os.environ["SLURM_CPUS_PER_TASK"]) if os.environ.get("SLURM_CPUS_PER_TASK") else None)
+
+    import numpy as np
+    import tensorflow as tf
+    if threads:
+        tf.config.threading.set_intra_op_parallelism_threads(threads)
+        tf.config.threading.set_inter_op_parallelism_threads(max(1, threads // 2))
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    tf.keras.utils.set_random_seed(args.seed)
+
+    from ExpertAgent.utils.local_data import get_run_dir
+    from ExpertAgent.DeepQExpert.deepQExpert import DeepQExpert, DEFAULT_NAME
+    from ExpertAgent.DeepQExpert.DeepQ_NNParam import DeepQ_NNParam
+    from ExpertAgent.DeepQExpert.trainingParam import TrainingParamCustom
+    from ExpertAgent.DeepQExpert.training_recorder import TrainingRecorder
+
+    run_dir = get_run_dir(args.env_name, DEFAULT_NAME, run_name, create=False)
+    if os.path.exists(os.path.join(run_dir, "run.json")) and not args.overwrite:
+        raise SystemExit(f"error: the run {run_dir} already exists (use --overwrite to replace it)")
+    os.makedirs(run_dir, exist_ok=True)
+    save_path = os.path.join(run_dir, "model")
+    logs_dir = os.path.join(run_dir, "logs")
+    work_dir = os.path.join(run_dir, "work")  # ExpertOp4Grid writes csv files in the current directory
+    os.makedirs(work_dir, exist_ok=True)
+
+    env, eval_env, env_path, train_chronics, eval_chronics = make_envs(args)
+
+    expert = args.variant == "expert"
+    tp = TrainingParamCustom()
+    # same training parameters as ExpertAgent/DeepQExpert/train.py
+    tp.lr = 1e-4
+    tp.lr_decay_steps = 30000
+    tp.minibatch_size = 256
+    tp.update_freq = 128
+    tp.step_increase_nb_iter = 100
+    tp.min_iter = 10
+    tp.update_nb_iter = 100
+    tp.oversampling_rate = 3
+    tp.buffer_size = 1000000
+    tp.min_observation = 10000
+    tp.random_sample_datetime_start = None
+    tp.update_tensorboard_freq = 256
+    tp.save_model_each = args.save_model_each
+    # exploration
+    tp.initial_epsilon = args.initial_epsilon
+    tp.final_epsilon = args.final_epsilon
+    tp.step_for_final_epsilon = args.step_for_final_epsilon
+    tp.initial_epsilon2 = args.initial_epsilon2 if expert else 0.
+    tp.final_epsilon2 = args.final_epsilon2 if expert else 0.
+    tp.step_for_final_epsilon2 = args.step_for_final_epsilon2 or args.iterations
+    tp.expert_rho_threshold = args.expert_rho_threshold
+    tp.expert_min_relief = args.expert_min_relief
+
+    li_attr_obs_X = ["rho"]
+    kwargs_archi = {"observation_size": DeepQ_NNParam.get_obs_size(env, li_attr_obs_X),
+                    "sizes": [800, 800, 800, 494, 494, 494],
+                    "activs": ["relu" for _ in range(6)],
+                    "list_attr_obs": li_attr_obs_X}
+    kwargs_converters = {"all_actions": None, "set_line_status": False, "change_line_status": False,
+                         "change_bus_vect": False, "set_topo_vect": True, "redispatch": False,
+                         "curtail": False, "storage": False}
+    kwargs_archi["action_size"] = DeepQExpert.get_action_size(env.action_space, None, kwargs_converters)
+    nn_archi = DeepQ_NNParam(**kwargs_archi)
+
+    repo_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    run_info = {
+        "run_name": run_name, "study": args.study, "variant": args.variant, "seed": args.seed,
+        "env_name": args.env_name, "agent": DEFAULT_NAME, "iterations": args.iterations,
+        "status": "running", "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "finished": None, "duration_s": None,
+        "training_param": tp.to_dict(), "nn_architecture": {k: v for k, v in kwargs_archi.items()},
+        "action_size": int(kwargs_archi["action_size"]),
+        "train_chronics": train_chronics, "eval_chronics": eval_chronics, "eval_max_steps": args.eval_max_steps,
+        "recording": {"window": args.window, "snapshot_every": args.snapshot_every,
+                      "snapshot_rho": args.snapshot_rho or args.expert_rho_threshold,
+                      "shadow_expert": not args.no_shadow, "eval_every": args.eval_every},
+        "git_commit": git_commit(repo_dir), "host": platform.node(), "python": sys.version.split()[0],
+        "slurm_job": os.environ.get("SLURM_JOB_ID"), "slurm_array_task": os.environ.get("SLURM_ARRAY_TASK_ID"),
+        "threads": threads, "argv": sys.argv[1:] if argv is None else list(argv),
+    }
+
+    def write_run_info():
+        with open(os.path.join(run_dir, "run.json"), "w") as f:
+            json.dump(run_info, f, indent=1, default=lambda o: o.item() if hasattr(o, "item") else str(o))
+
+    write_run_info()
+    print(f"run {run_name}: {args.variant}, seed {args.seed}, {args.iterations} steps -> {run_dir}", flush=True)
+
+    agent = DeepQExpert(action_space=env.action_space, nn_archi=nn_archi, name=DEFAULT_NAME,
+                        istraining=True, verbose=False, **kwargs_converters)
+    recorder = TrainingRecorder(run_dir, env,
+                                rho_threshold=args.snapshot_rho or args.expert_rho_threshold,
+                                window=args.window, snapshot_every=args.snapshot_every,
+                                shadow_expert=not args.no_shadow,
+                                eval_env=eval_env if args.eval_every > 0 else None,
+                                eval_chronics=eval_chronics, eval_every=args.eval_every,
+                                eval_max_steps=args.eval_max_steps)
+
+    start = time.time()
+    cwd = os.getcwd()
+    os.chdir(work_dir)
+    try:
+        agent.train(env, args.iterations, save_path=save_path, logdir=logs_dir, training_param=tp,
+                    recorder=recorder)
+        run_info["status"] = "finished"
+    except BaseException as exc:
+        run_info["status"] = f"failed: {type(exc).__name__}: {exc}"
+        raise
+    finally:
+        os.chdir(cwd)
+        run_info["finished"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        run_info["duration_s"] = round(time.time() - start, 1)
+        run_info["expert_errors"] = int(getattr(agent.deep_q, "_expert_errors", 0) or 0)
+        write_run_info()
+    print(f"run {run_name} finished in {run_info['duration_s'] / 3600:.2f} h", flush=True)
+
+
+if __name__ == "__main__":
+    main()

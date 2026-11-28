@@ -1,6 +1,9 @@
+import os
 import numpy as np
 from grid2op.Converter import IdToAct
 from l2rpn_baselines.utils.deepQAgent import DeepQAgent
+
+from ExpertAgent.DeepQExpert.trainingParam import TrainingParamCustom
 
 try:
     import tensorflow as tf
@@ -52,6 +55,24 @@ class DeepQAgentCustom(DeepQAgent):
             converter.filter_action(filter_fun)
         return converter.all_actions
     
+    def load(self, path):
+        """Same as :func:`DeepQAgent.load`, but the training parameters are read back as
+        :class:`TrainingParamCustom` (the base class would drop the parameters of the expert exploration)."""
+        tmp_me = os.path.join(path, self.name)
+        if not os.path.exists(tmp_me):
+            raise RuntimeError("The model should be stored in \"{}\". But this appears to be empty".format(tmp_me))
+        self._load_action_space(tmp_me)
+        self._training_param = TrainingParamCustom.from_json(os.path.join(tmp_me, "training_params.json"))
+        self.deep_q = self._nn_archi.make_nn(self._training_param)
+        try:
+            self.deep_q.load_network(tmp_me, name=self.name)
+        except Exception as e:
+            raise RuntimeError("Impossible to load the model located at \"{}\" with error \n{}".format(path, e))
+        for nm_attr in ["_time_step_lived", "_nb_chosen", "_proba"]:
+            conv_path = os.path.join(tmp_me, "{}.npy".format(nm_attr))
+            if os.path.exists(conv_path):
+                setattr(self, nm_attr, np.load(file=conv_path))
+
     def _fill_vectors(self, training_param):
         self._vector_size  = self.nb_ * training_param.update_tensorboard_freq
         self._actions_per_ksteps = np.zeros((self._vector_size, self.action_space.size()), dtype=int)

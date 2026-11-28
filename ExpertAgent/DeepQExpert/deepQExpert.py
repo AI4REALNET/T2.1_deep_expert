@@ -22,7 +22,6 @@ from ExpertAgent.DeepQExpert.heuristics import RecoPowerlineModule, RecoverInitT
 
 DEFAULT_NAME = "DeepQExpert"
 
-logging.basicConfig(level=logging.INFO, filename="deepQExpert1.log", filemode="w")
 logger = logging.getLogger(__name__)
 
 class DeepQExpert(DeepQAgentCustom):
@@ -138,7 +137,8 @@ class DeepQExpert(DeepQAgentCustom):
               iterations,
               save_path,
               logdir,
-              training_param=None):
+              training_param=None,
+              recorder=None):
         """
         Part of the public l2rpn-baselines interface, this function allows to train the baseline.
 
@@ -166,6 +166,10 @@ class DeepQExpert(DeepQAgentCustom):
             The meta parameters for the training procedure. This is currently ignored if the model is reloaded (in that
             case the parameters used when first created will be used)
 
+        recorder: :class:`ExpertAgent.DeepQExpert.training_recorder.TrainingRecorder`, optional
+            Records the training (episodes, decisions, greedy evaluations) to replay it afterwards. Only with a
+            single environment.
+
         """        
         if training_param is None:
             training_param = TrainingParamCustom()
@@ -177,6 +181,8 @@ class DeepQExpert(DeepQAgentCustom):
         else:
             training_param = self._training_param
         self._init_deep_q(self._training_param, env)
+        # ExpertOp4Grid works on the grid of the environment, whatever the path written in config.ini
+        self.deep_q.set_grid_path(env.get_path_env())
         self._fill_vectors(self._training_param)
         
         # create an index table to retreive the action ids for specific substations
@@ -220,7 +226,7 @@ class DeepQExpert(DeepQAgentCustom):
         training_step = self._training_param.last_step
 
         self.epsilon = self._training_param.initial_epsilon
-        # self.epsilon2 = self._training_param.initial_epsilon2
+        self.epsilon2 = self._training_param.get_next_epsilon2(current_step=training_step)
 
         # now the number of alive frames and total reward depends on the "underlying environment". It is vector instead
         # of scalar
@@ -269,6 +275,12 @@ class DeepQExpert(DeepQAgentCustom):
         # this is for the "limit the episode length" depending on your previous success
         self._total_sucesses = 0
 
+        if recorder is not None and self.__nb_env != 1:
+            warnings.warn("The training recorder works with a single environment only, it is not used")
+            recorder = None
+        if recorder is not None:
+            recorder.start(self)
+
         
         with tqdm(total=iterations - training_step, disable=not self.verbose) as pbar:
             while training_step < iterations:
@@ -287,11 +299,14 @@ class DeepQExpert(DeepQAgentCustom):
                 # Slowly decay the exploration parameter epsilon
                 # if self.epsilon > training_param.FINAL_EPSILON:
                 self.epsilon = self._training_param.get_next_epsilon(current_step=training_step)
-                # self.epsilon2 = self._training_param.get_next_epsilon2(current_step=training_step)
+                self.epsilon2 = self._training_param.get_next_epsilon2(current_step=training_step)
                 
                 # then we need to predict the next moves. Agents have been adapted to predict a batch of data
-                # pm_i, pq_v, act = self._next_move(initial_state, self.epsilon, expert_action_index)
-                pm_i, pq_v, act = self._next_move(initial_state, self.epsilon, env , obs)
+                pm_i, pq_v, act = self._next_move(initial_state, self.epsilon, env, obs, self.epsilon2)
+                if recorder is not None:
+                    recorder.set_epsilons(self.epsilon, self.epsilon2)
+                    recorder.before_step(self, training_step, obs, self.deep_q.last_decision,
+                                         self.epsilon, self.epsilon2)
 
                 # todo store the illegal / ambiguous / ... actions
                 reward, done = self._init_local_train_loop()
@@ -301,6 +316,10 @@ class DeepQExpert(DeepQAgentCustom):
                     act = act[0]
 
                 temp_observation_obj, temp_reward, temp_done, info = env.step(act)
+                # the curriculum of the training stops the episode after this step (see _update_loop)
+                capped = (not temp_done) and self._curr_iter_env >= self._max_iter_env_
+                env_reward = float(temp_reward)
+                env_done = bool(temp_done)
 
                 if self.__nb_env == 1:
                     # dirty hack to wrap them into list
@@ -322,6 +341,11 @@ class DeepQExpert(DeepQAgentCustom):
                     # infinite loss in this case
                     raise RuntimeError("ERROR INFINITE LOSS")
 
+                if recorder is not None:
+                    recorder.after_step(self, training_step, pm_i[0], act, temp_observation_obj[0], env_reward,
+                                        env_done, capped, info[0], float(self._losses[training_step]),
+                                        getattr(self, "train_lr", None), int(self._max_iter_env_))
+
                 # Save the network every 1000 iterations
                 if training_step % SAVING_NUM == 0 or training_step == iterations - 1:
                     self.save(save_path)
@@ -335,10 +359,13 @@ class DeepQExpert(DeepQAgentCustom):
                 pbar.update(1)
 
         self.save(save_path)
+        if recorder is not None:
+            recorder.maybe_eval(self, training_step)
+            recorder.close(training_step)
 
-    def _next_move(self, curr_state, epsilon, env, obs):
+    def _next_move(self, curr_state, epsilon, env, obs, epsilon2=None):
         if self.deep_q is not None:
-            pm_i, pq_v = self.deep_q.predict_movement(curr_state, epsilon, env, obs)
+            pm_i, pq_v = self.deep_q.predict_movement(curr_state, epsilon, env, obs, epsilon2=epsilon2)
         else:
             raise Exception("The model is not yet initialized")
         act = self._convert_all_act(pm_i)

@@ -259,6 +259,10 @@ python ExpertAgent/DeepQExpert/train.py \
 ```
 At the end of the training, the weights of the model and some information concerning the neural network architecture are saved in `local_data/l2rpn_case14_sandbox/DeepQExpert/run_<date-time>/model`, and the tensorboard logs in `.../logs`. `--save_path` and `--logs_dir` can still be given to save elsewhere.
 
+#### Compare the exploration guided by the expert with a random exploration
+[`demo/training_dashboard`](demo/training_dashboard/README.md) trains the agent with and without the expert
+exploration (on a HPC cluster for instance), records the trainings and replays them side by side in a dashboard.
+
 #### Evaluate
 To evaluate the released model (downloaded on first use), the following command could be executed from root and using CLI:
 ```bash

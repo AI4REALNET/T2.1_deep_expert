@@ -1,0 +1,162 @@
+# DeepQExpert training dashboard: exploring with the expert vs. at random
+
+This demo compares two trainings of the DeepQExpert agent on `l2rpn_case14_sandbox`:
+
+| Variant | When the agent explores (probability $\varepsilon$) and the grid is stressed |
+|---|---|
+| `expert` | with probability $\varepsilon_2$ it takes one of the actions proposed by the expert ([ExpertOp4Grid](https://github.com/Mleyliabadi/ExpertOp4Grid)), else a random action |
+| `baseline` | it takes a random action of the whole action space ($\varepsilon_2 = 0$: the expert is never queried) |
+
+Everything else is identical: network, training parameters, scenarios and seeds. With the same seed the random draws
+are the same in both variants, so two runs only differ from the first time the expert acts.
+
+The runs are trained without display (on a HPC cluster for instance), recorded on disk, and replayed afterwards in the
+dashboard.
+
+## How the expert exploration works
+
+At each training step:
+
+1. with probability $1-\varepsilon$, the agent exploits: it takes the action of highest Q-value;
+2. else it explores. If a line is loaded at `expert_rho_threshold` or more, with probability $\varepsilon_2$ the expert
+   is queried and the agent takes one of its actions at random;
+3. else, or if the expert has nothing to propose, the agent takes a random action of its action space.
+
+- $\varepsilon$ decreases from `initial_epsilon` (0.4) to `final_epsilon` in `step_for_final_epsilon` steps (100k).
+- $\varepsilon_2$ decreases slowly, from `initial_epsilon2` (0.6) to `final_epsilon2` (0.3) over the whole training
+  (`step_for_final_epsilon2`, by default `--iterations`).
+- What the expert proposes depends on the state:
+  - **a line is overloaded** ($\rho > 1$): the expert studies the lines loaded at `max(expert_rho_threshold, 0.99)` or
+    more, and its actions of simulated score 3 or 4 are kept (rule `overload`, as before);
+  - **no line is overloaded yet** (possible when `expert_rho_threshold < 1`, for instance 0.8): ExpertOp4Grid cannot
+    score its actions, its score needs an overload. The expert studies the most loaded line, and an action is kept if,
+    simulated, it lowers the maximum $\rho$ of the grid by at least `expert_min_relief` (0.05) without game over nor
+    new overload (rule `preventive`).
+
+The actions of the expert are those of the action space of the agent (179 topological actions on case14), so both
+variants choose in the same set: the expert only changes *which* actions are tried while exploring.
+
+### Changes to the agent made for this comparison
+
+Some of them change the training, so these runs are not comparable with the released model `models-v1`:
+
+- the greedy action is the one of highest Q-value (`argmax(Q)`), and no longer of highest `|Q|`, which could pick
+  the action the network rates worst;
+- the target network of the Double DQN has its own weights: it was built on the layers of the trained network, so it
+  was the same network and did not stabilise the training (this comes from l2rpn-baselines);
+- the update of the target network works with Keras 3 (the l2rpn-baselines one fails at the first training step);
+- $\varepsilon_2$ decreases along the training instead of staying constant, and the threshold of the expert is a
+  parameter, with the `preventive` rule below 1;
+- the expert no longer prints at each call, and its failures fall back to a random exploration instead of stopping
+  the training.
+
+## Train the runs
+
+### Locally
+
+From the root of the repository:
+
+```bash
+python demo/training_dashboard/run_training.py --variant expert   --seed 0
+python demo/training_dashboard/run_training.py --variant baseline --seed 0
+```
+
+Each call trains one agent and writes it in `local_data/l2rpn_case14_sandbox/DeepQExpert/<study>_<variant>_s<seed>/`
+(`demo_expert_s0`, `demo_baseline_s0`...). An existing run is not replaced unless `--overwrite` is given.
+`python demo/training_dashboard/run_training.py --help` lists all the options; the main ones:
+
+| Option | Default | |
+|---|---|---|
+| `--iterations` | 1000000 | training steps, as the released model |
+| `--study` | `demo` | prefix of the run names, to keep several comparisons apart |
+| `--expert_rho_threshold` | 0.99 | the expert is queried when a line is loaded at this value or more |
+| `--initial_epsilon2`, `--final_epsilon2` | 0.6, 0.3 | slow decay of $\varepsilon_2$ (expert variant) |
+| `--step_for_final_epsilon` | 100000 | steps for $\varepsilon$ to reach its final value (both variants) |
+| `--eval_every` | 20000 | steps between two evaluations of the greedy policy |
+| `--snapshot_every` | 250 | steps between two sampled decisions (see below) |
+
+### On a HPC cluster (Slurm)
+
+1. **Install**, on the cluster, the repository and its prerequisites as in the main [README](../../README.md)
+   (ExpertOp4Grid, l2rpn-baselines, lightsim2grid). Install this package in editable mode, so that the runs go to the
+   `local_data` folder of the repository:
+   ```bash
+   pip install -e .
+   ```
+   Otherwise set `EXPERTAGENT_LOCAL_DATA` to the folder to use, for instance in `slurm_train.sh`.
+2. **Download the environment** on the login node (compute nodes often have no internet access):
+   ```bash
+   python -c "import grid2op; grid2op.make('l2rpn_case14_sandbox')"
+   ```
+   It goes to `~/data_grid2op`; use `--data_dir` if it is somewhere else.
+3. **Check** with a short run that everything works:
+   ```bash
+   python demo/training_dashboard/run_training.py --variant expert --seed 0 --study test --iterations 2000 --eval_every 1000
+   ```
+4. **Submit** the 10 trainings (2 variants × 5 seeds) as a job array, after adapting the `#SBATCH` lines of
+   [`slurm_train.sh`](slurm_train.sh) (partition, account, time) and the activation of your python environment:
+   ```bash
+   mkdir -p slurm_logs
+   sbatch demo/training_dashboard/slurm_train.sh
+   ```
+   Options given after the script go to every run, for instance
+   `sbatch demo/training_dashboard/slurm_train.sh --expert_rho_threshold 0.8 --study demo80`.
+   Each run prints one line every 1000 steps in `slurm_logs/`, and `run.json` gives its status
+   (`running`, `finished` or `failed: ...`).
+
+   Resources: CPU only, 4 cores and 8 GB per run. On a laptop CPU (4 threads per run), a run of 1M steps takes
+   about 3 to 4 hours: ~150 training steps per second, up to 85 s per evaluation (50 evaluations), and 0.2 to 0.3 s
+   per expert query (about 1000 to 2000 queries, almost all in the first 100k steps, while $\varepsilon$ is high).
+   The script asks for 1 day to keep a margin on slower cores. Progress goes to `slurm_logs/*.out`, errors and tracebacks to `slurm_logs/*.err`.
+
+5. **Copy the runs back** to your machine. The dashboard needs the recordings only, not the models:
+   ```bash
+   rsync -av --exclude model/ --exclude logs/ --exclude work/ \
+       <user>@<cluster>:<path>/T2.1_deep_expert/local_data/l2rpn_case14_sandbox/DeepQExpert/ \
+       local_data/l2rpn_case14_sandbox/DeepQExpert/
+   ```
+   Remove the two `--exclude` of `model/` and `logs/` to also get the trained networks and the tensorboard logs.
+
+A run cannot be resumed: if a job reaches its time limit, train it again with `--overwrite` and more time.
+
+## What a run contains
+
+| File | Content |
+|---|---|
+| `run.json` | variant, seed, all the parameters, git commit, host, status and duration |
+| `grid.json` | the grid (substations, lines, layout), to draw it without grid2op |
+| `episodes.csv` | one row per training episode: length, reward, how it ended (`game_over`, or `cap` when the curriculum of the training stops it), scenario, number of actions exploited / explored at random / explored from the expert |
+| `windows.csv` | one row per 1000 steps: $\varepsilon$, $\varepsilon_2$, loss, explorations, stressed states, expert queries and their time |
+| `decisions.jsonl` | snapshots of single decisions: state of the grid ($\rho$, lines in service), action, how it was chosen, zone of interest of the expert, distance between the action and the zone |
+| `eval.csv` | every `--eval_every` steps, the greedy policy (no exploration, no heuristic) played on 10 fixed scenarios for one week (2016 steps): steps survived and reward |
+| `eval_do_nothing.csv` | the same for "do nothing", as reference |
+| `model/`, `logs/` | the trained network and the tensorboard logs |
+
+A decision is recorded at every exploration of an expert action (`"reason": "expert"`), and, in both variants, at the
+first stressed step every `--snapshot_every` steps (`"reason": "sample"`): the sampled decisions are the ones to
+compare between variants. Their zone of interest is the one the expert computed for the decision when it was
+queried, else it is computed for the snapshot only (`"zone_from": "shadow"`), without changing the training.
+
+The convergence is measured on `eval.csv`: the training episodes are shortened by a curriculum (10 steps at first,
+then longer as the agent succeeds), so their length is not comparable along the training.
+
+## Dashboard
+
+```bash
+pip install -r demo/training_dashboard/requirements.txt   # dash, dash-bootstrap-components, plotly, pandas
+python demo/training_dashboard/app.py                      # then open http://127.0.0.1:8050
+```
+
+It reads the runs of `local_data/l2rpn_case14_sandbox/DeepQExpert/` (`--runs_dir` to read them elsewhere) and groups
+them by study. It rereads the files every minute, so it can also follow runs still being copied or trained.
+
+- **Summary**: for each variant, the steps survived by the greedy policy at the last evaluation (mean ± standard
+  deviation over the seeds), the number of expert explorations and the training time per run.
+- **Convergence**: steps survived by the greedy policy along the training, mean over the seeds with the min–max band,
+  "do nothing" as reference. Against training steps, or training time: the expert costs computation time, and the
+  comparison should hold on both.
+- **How the agents explore**: explorations per 1000 steps, expert and random.
+- **Does the learned policy act where the expert would?**: share of the sampled greedy decisions on a stressed grid
+  whose action changes a substation of the expert zone.
+- **Replay**: for one seed, the two agents side by side at the training step of the slider (▶ to play): the grid
+  with the line loads, the expert zone and the substations changed by the agent, and how the action was chosen.
