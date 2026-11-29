@@ -143,7 +143,7 @@ def empty_figure(message, height=320):
 
 def convergence_figure(runs, study, x_axis):
     fig = go.Figure()
-    reference, max_steps = None, None
+    reference, rules_reference, max_steps = None, None, None
     for variant in VARIANTS:
         curves = [eval_curve(r, x_axis) for r in runs_of(runs, study, variant)]
         curves = [c for c in curves if not c.empty]
@@ -172,12 +172,20 @@ def convergence_figure(runs, study, x_axis):
             do_nothing = read_csv(runs_of(runs, study, variant)[0], "eval_do_nothing.csv")
             if not do_nothing.empty:
                 reference = float(do_nothing["survived"].mean())
+        if rules_reference is None:
+            rules_only = read_csv(runs_of(runs, study, variant)[0], "eval_rules.csv")
+            if not rules_only.empty:
+                rules_reference = float(rules_only["survived"].mean())
         fig.update_xaxes(title=x_title)
     if not fig.data:
         return empty_figure("No evaluation recorded yet for this study")
     if reference is not None:
         fig.add_hline(y=reference, line=dict(color=TEXT2, width=1.5, dash="dash"),
                       annotation_text=f"Do nothing: {reference:.0f}", annotation_position="top left",
+                      annotation_font=dict(color=TEXT2))
+    if rules_reference is not None:
+        fig.add_hline(y=rules_reference, line=dict(color=TEXT2, width=1.5, dash="dot"),
+                      annotation_text=f"Rules alone: {rules_reference:.0f}", annotation_position="top right",
                       annotation_font=dict(color=TEXT2))
     title = "Steps survived by the greedy policy"
     if max_steps:
@@ -209,6 +217,52 @@ def exploration_figure(runs, study):
     fig.update_xaxes(title="Training step")
     fig.update_yaxes(title=f"Explorations per {window} steps<br>(mean over the runs)", rangemode="tozero")
     return base_layout(fig)
+
+
+def window_figure(runs, study, value, message, y_title, y_range=None):
+    """One line per variant (mean over the runs) of ``value(windows)``, a series indexed by the training step"""
+    fig = go.Figure()
+    for variant in VARIANTS:
+        series = []
+        for run in runs_of(runs, study, variant):
+            windows = read_csv(run, "windows.csv")
+            if windows.empty:
+                continue
+            values = value(windows)
+            if values is not None and values.notna().any():
+                series.append(values.rename(len(series)))
+        if not series:
+            continue
+        mean = pd.concat(series, axis=1).mean(axis=1).dropna()
+        fig.add_trace(go.Scatter(x=mean.index, y=mean, mode="lines", name=VARIANT_LABEL[variant],
+                                 line=dict(color=VARIANT_COLOR[variant], width=2),
+                                 hovertemplate="%{y:.3g}<extra>" + VARIANT_LABEL[variant] + "</extra>"))
+    if not fig.data:
+        return empty_figure(message)
+    fig.update_xaxes(title="Training step")
+    fig.update_yaxes(title=y_title, rangemode="tozero", range=y_range)
+    return base_layout(fig)
+
+
+def rules_figure(runs, study):
+    """Share of the greedy decisions that take the action of the rules, when the rules give one"""
+    def agreement(windows):
+        if "n_rule_agree" not in windows or not windows["n_exploit_labelled"].fillna(0).any():
+            return None
+        share = windows["n_rule_agree"] / windows["n_exploit_labelled"].where(windows["n_exploit_labelled"] > 0)
+        return (share * 100).set_axis(windows["step"])
+    return window_figure(runs, study, agreement, "This study does not train with the rules as teacher",
+                         "Greedy decisions taking<br>the rule action (%)", y_range=[0, 105])
+
+
+def q_figure(runs, study):
+    """Mean of the highest Q-value of the decisions: above the maximum return, the values have diverged"""
+    def q_max(windows):
+        if "q_max_mean" not in windows:
+            return None
+        return windows["q_max_mean"].set_axis(windows["step"])
+    return window_figure(runs, study, q_max, "Not recorded for this study (older runs)",
+                         "Mean highest Q-value<br>of the decisions")
 
 
 def zone_figure(runs, study, n_bins=15):
@@ -349,11 +403,24 @@ def decision_card(snap):
         ("Action", action),
         ("Max line load", f"{before:.0%} → {outcome}" if before is not None else outcome),
         ("Expert zone", f"{', '.join(map(str, snap['zone'])) or 'none'} ({zone_from})"),
+        *([("Rules", rules_text(snap))] if "rule_label" in snap else []),
         ("Exploration", f"ε = {snap['epsilon']:.3f}, ε₂ = {snap['epsilon2']:.2f}"),
     ]
     return html.Dl([el for k, v in items for el in (html.Dt(k, className="col-4 fw-normal text-muted"),
                                                     html.Dd(v, className="col-8 mb-1"))],
                    className="row small mb-0")
+
+
+def rules_text(snap):
+    label, kind = snap.get("rule_label", -1), snap.get("rule_kind")
+    if label is None or label < 0:
+        text = "no label (the rules do not solve this state)"
+    else:
+        text = ("back to the reference topology" if kind == "revert" else "do nothing") + \
+               (", taken" if snap.get("action_id") == label else ", not taken")
+    if snap.get("reconnected"):
+        text += "; a line was reconnected"
+    return text
 
 
 # ---------------------------------------------------------------------------------------------- app
@@ -401,8 +468,9 @@ def make_app(root):
         filters,
         dbc.Row(id="tiles", className="g-3 mb-2"),
         html.H5("Convergence", className="mt-2"),
-        html.P("The greedy policy (no exploration, no heuristic) is evaluated regularly on fixed scenarios. "
-               "Line: mean over the seeds; band: min–max.", className="small text-muted mb-0"),
+        html.P("The greedy policy (no exploration; with the reconnection of the lines when the study uses this "
+               "rule) is evaluated regularly on fixed scenarios. Line: mean over the seeds; band: min–max.",
+               className="small text-muted mb-0"),
         dcc.Graph(id="convergence", config={"displayModeBar": False}),
         dbc.Row([
             dbc.Col([html.H6("How the agents explore"),
@@ -411,6 +479,16 @@ def make_app(root):
                      html.P("Sampled greedy decisions on a stressed grid whose action changes a substation of the "
                             "expert zone.", className="small text-muted mb-0"),
                      dcc.Graph(id="zone", config={"displayModeBar": False})], md=6),
+        ]),
+        dbc.Row([
+            dbc.Col([html.H6("Does the network learn the rules?"),
+                     html.P("When the rules give an action (do nothing, or back to the reference topology), share "
+                            "of the greedy decisions that take it.", className="small text-muted mb-0"),
+                     dcc.Graph(id="rules", config={"displayModeBar": False})], md=6),
+            dbc.Col([html.H6("Are the Q-values sound?"),
+                     html.P("Values above the maximum return (100 with the margin reward) mean the training "
+                            "diverged.", className="small text-muted mb-0"),
+                     dcc.Graph(id="qvalues", config={"displayModeBar": False})], md=6),
         ]),
         html.H5("Replay", className="mt-3"),
         dbc.Row([
@@ -453,12 +531,13 @@ def make_app(root):
         return (options, seed, iterations, marks, info, *styles)
 
     @app.callback(Output("convergence", "figure"), Output("exploration", "figure"), Output("zone", "figure"),
+                  Output("rules", "figure"), Output("qvalues", "figure"),
                   Output("tiles", "children"), Input("study", "value"), Input("x-axis", "value"),
                   Input("refresh", "n_intervals"))
     def update_charts(study, x_axis, _):
         runs, _ = studies()
         return (convergence_figure(runs, study, x_axis), exploration_figure(runs, study), zone_figure(runs, study),
-                tiles(runs, study))
+                rules_figure(runs, study), q_figure(runs, study), tiles(runs, study))
 
     def tiles(runs, study):
         cols = []

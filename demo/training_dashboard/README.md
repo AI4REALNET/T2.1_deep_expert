@@ -86,6 +86,16 @@ Each call trains one agent and writes it in `local_data/l2rpn_case14_sandbox/Dee
 | `--update_freq` | 128 | training steps between two updates of the network |
 | `--obs_attrs` | `rho` | attributes of the observation given to the network, e.g. `rho,topo_vect,line_status` |
 | `--reward` | `l2rpn` | `l2rpn`, `l2rpn_scaled` or `margin`, see [Reward](#reward) |
+| `--sizes` | `800,800,800,494,494,494` | sizes of the hidden layers of the network |
+| `--tau` | 0.01 | rate of the update of the target network after each update of the network |
+| `--huber_delta` | 0 | if > 0, Huber loss of this threshold instead of the squared error |
+| `--max_grad_norm` | none | if set, the global norm of the gradients is clipped to this value |
+| `--bootstrap_truncation` | off | an episode stopped by the curriculum or the end of the scenario is not stored as a game over |
+| `--reconnect` | off | fixed rule: reconnect a disconnected line as soon as possible, see [Fixed rules](#fixed-rules-and-the-rules-as-teacher) |
+| `--rule_weight` | 0 | if > 0, the rules teach the network, weight of their loss |
+| `--rule_margin` | 1 | margin of the rule action over the other Q-values, in reward units |
+| `--rule_rho_safe` | 0.8 | a substation is put back in its reference topology if the max $\rho$ stays below this value |
+| `--rule_rho_danger` | 0.95 | the rules give a label only if their action keeps the max $\rho$ below this value |
 | `--eval_every` | 20000 | steps between two evaluations of the greedy policy |
 | `--snapshot_every` | 250 | steps between two sampled decisions (see below) |
 
@@ -95,6 +105,41 @@ the greedy policies end up playing one fixed topology and survive about as long 
 (32 times more updates, about 3 times slower), `--obs_attrs rho,topo_vect,line_status` and `--final_epsilon 0.01`
 address these three points. The attributes of the observation are not scaled: prefer those of order 1 (`rho`,
 `topo_vect`, `line_status`, `time_before_cooldown_sub`...) to powers in MW.
+
+These options alone make it worse (pilots of 500k steps, 3 seeds): with 32 times more updates, the squared error, a
+large network and a target network that follows the trained one after about 100 updates, the Q-values diverge (up to
+13 times the maximum possible return with `margin`). The differences between the actions are then smaller than the
+errors on the values, and the greedy policy changes the topology 25 to 80 times per scenario, mostly on noise. The
+next options make the learning stable and teach the network when not to act.
+
+### Fixed rules and the rules as teacher
+
+The rules are in [`ExpertAgent/DeepQExpert/rules.py`](../../ExpertAgent/DeepQExpert/rules.py), the same for all the
+variants:
+
+- **reconnection** (`--reconnect`), a fixed rule: a disconnected line is reconnected as soon as its cooldown is over,
+  if its simulation ends without game over. It is added to the action of the network, in training and in evaluation.
+  The action space of the network has no line action, so without it a line tripped by an overload stays out until the
+  end of the episode.
+- **teacher** (`--rule_weight` > 0): at each step, the rules give the action they would take, from the 179 actions of
+  the network: put a substation back in its reference topology (all on bus 1) if the simulation keeps the max $\rho$
+  below `--rule_rho_safe`, else do nothing. The action is a label of the transition only if the rules solve the
+  situation: its simulation ends without game over and with the max $\rho$ below `--rule_rho_danger`. The network is
+  trained with the large margin loss of DQfD (Deep Q-learning from Demonstrations) on top of the temporal difference
+  loss:
+
+  $$L = \mathrm{Huber}(\text{TD error}) + \lambda \left[\max_a \big(Q(s,a) + m\,\mathbb{1}_{a \neq a_R}\big) - Q(s,a_R)\right]$$
+
+  with $a_R$ the label, $\lambda$ `--rule_weight` and $m$ `--rule_margin` (on the labelled transitions only). The
+  Q-value of the rule action is pushed above the others by $m$, but it is a preference, not a constraint: when
+  another action really leads to a better return, the temporal difference wins and the network learns to deviate.
+  When the grid is stressed and the rules do not relieve it, there is no label: the network learns from the reward
+  only, and this is where the expert exploration acts. The margin is in reward units: use it with a reward between 0
+  and 1 (`margin` or `l2rpn_scaled`).
+
+The evaluation plays the greedy network alone (plus the reconnection with `--reconnect`): the dashboard shows what the
+network has learned. "Rules alone" (reconnection, back to the reference topology, else do nothing) is a second
+reference, next to "do nothing": the network has to beat it.
 
 ### Reward
 
@@ -144,6 +189,16 @@ over. The rewards are defined in [`ExpertAgent/DeepQExpert/rewards.py`](../../Ex
    ```bash
    sbatch demo/training_dashboard/slurm_train.sh --expert_rho_threshold 0.8 --step_for_final_epsilon 300000 --study demo80_long
    ```
+   With the stable learning and the rules (see [Fixed rules](#fixed-rules-and-the-rules-as-teacher)), a pilot of
+   the baseline variant, 3 seeds, 500k steps, first with the line loads only, then with the topology:
+   ```bash
+   COMMON="--expert_rho_threshold 0.8 --iterations 500000 --final_epsilon 0.01 --update_freq 16 --reward margin \
+       --sizes 256,256,256 --tau 0.001 --huber_delta 1 --max_grad_norm 10 --bootstrap_truncation \
+       --reconnect --rule_weight 1 --rule_margin 1"
+   VARIANTS="baseline" SEEDS="0 1 2" sbatch --array=0-2 demo/training_dashboard/slurm_train.sh $COMMON --study rules_rho
+   VARIANTS="baseline" SEEDS="0 1 2" sbatch --array=0-2 demo/training_dashboard/slurm_train.sh $COMMON \
+       --obs_attrs rho,topo_vect,line_status --study rules_obs
+   ```
    Each run prints one line every 1000 steps in `slurm_logs/`, and `run.json` gives its status
    (`running`, `finished` or `failed: ...`).
 
@@ -169,10 +224,11 @@ A run cannot be resumed: if a job reaches its time limit, train it again with `-
 | `run.json` | variant, seed, all the parameters, git commit, host, status and duration |
 | `grid.json` | the grid (substations, lines, layout), to draw it without grid2op |
 | `episodes.csv` | one row per training episode: length, reward, how it ended (`game_over`, or `cap` when the curriculum of the training stops it), scenario, number of actions exploited / explored at random / explored from the expert |
-| `windows.csv` | one row per 1000 steps: $\varepsilon$, $\varepsilon_2$, loss, explorations, stressed states, expert queries and their time |
-| `decisions.jsonl` | snapshots of single decisions: state of the grid ($\rho$, lines in service), action, how it was chosen, zone of interest of the expert, distance between the action and the zone |
-| `eval.csv` | every `--eval_every` steps, the greedy policy (no exploration, no heuristic) played on 10 fixed scenarios for one week (2016 steps): steps survived and reward |
+| `windows.csv` | one row per 1000 steps: $\varepsilon$, $\varepsilon_2$, loss, explorations, stressed states, expert queries and their time; mean highest Q-value of the decisions; with the rules: temporal difference and margin losses, labelled steps (`n_labelled`, `n_label_revert`), greedy decisions on a labelled step and those taking the label (`n_exploit_labelled`, `n_rule_agree`), reconnections |
+| `decisions.jsonl` | snapshots of single decisions: state of the grid ($\rho$, lines in service), action, how it was chosen, zone of interest of the expert, distance between the action and the zone; with the rules, their label and whether a line was reconnected |
+| `eval.csv` | every `--eval_every` steps, the greedy policy (no exploration, with the reconnection if `--reconnect`) played on 10 fixed scenarios for one week (2016 steps): steps survived and reward |
 | `eval_do_nothing.csv` | the same for "do nothing", as reference |
+| `eval_rules.csv` | with `--reconnect` or `--rule_weight`, the same for the rules alone, as second reference |
 | `model/`, `logs/` | the trained network and the tensorboard logs |
 
 A decision is recorded at every exploration guided by the expert (`"reason": "expert"`), and, in all variants, at the
@@ -196,8 +252,11 @@ them by study. It rereads the files every minute, so it can also follow runs sti
 - **Summary**: for each variant, the steps survived by the greedy policy at the last evaluation (mean ± standard
   deviation over the seeds), the number of expert explorations and the training time per run.
 - **Convergence**: steps survived by the greedy policy along the training, mean over the seeds with the min–max band,
-  "do nothing" as reference. Against training steps, or training time: the expert costs computation time, and the
-  comparison should hold on both.
+  "do nothing" (and "rules alone" when the study uses the rules) as reference. Against training steps, or training
+  time: the expert costs computation time, and the comparison should hold on both.
+- **Does the network learn the rules?**: when the rules give an action, share of the greedy decisions that take it.
+- **Are the Q-values sound?**: mean highest Q-value of the decisions; above the maximum return ($1/(1-0.99) = 100$
+  with a reward between 0 and 1), the training diverged.
 - **How the agents explore**: explorations per 1000 steps, guided by the expert or random, per variant.
 - **Does the learned policy act where the expert would?**: share of the sampled greedy decisions on a stressed grid
   whose action changes a substation of the expert zone.

@@ -58,6 +58,8 @@ class DeepQ_NN(BaseDeepQ):
         self._expert_errors = 0
         self._action_subs = None
         self._target_update = None
+        self._train_step = None
+        self.last_train_stats = None
         self.last_decision = {"source": "exploit", "expert": None}
         # for ExpertOp4Grid
         self.config_parser = configparser.ConfigParser()
@@ -108,6 +110,87 @@ class DeepQ_NN(BaseDeepQ):
                     dest.assign(rate * src.value + (1.0 - rate) * dest.value)
             self._target_update = (key, update)
         self._target_update[1](tf.constant(tau, dtype=tf.float32))
+
+    def train(self, s_batch, a_batch, r_batch, d_batch, s2_batch, tf_writer=None, batch_size=None, labels=None):
+        """One update of the network on a minibatch (Double DQN target).
+
+        Without Huber loss, gradient clipping nor rule teacher (see :meth:`TrainingParamCustom.custom_training_step`),
+        this is the update of l2rpn_baselines (squared error). Else the loss is
+
+            Huber(TD error) + rule_weight * mean over the labelled transitions of
+            [max_a (Q(s, a) + rule_margin * 1(a != label)) - Q(s, label)]
+
+        (large margin loss of DQfD), with ``labels`` the action of the rules or -1 when the rules give no label.
+        The statistics of the last update are kept in :attr:`last_train_stats`.
+        """
+        tp = self._training_param
+        if not (isinstance(tp, TrainingParamCustom) and tp.custom_training_step()):
+            return super().train(s_batch, a_batch, r_batch, d_batch, s2_batch, tf_writer=tf_writer,
+                                 batch_size=batch_size)
+        if labels is None:
+            labels = np.full(len(a_batch), -1, dtype=np.int32)
+        step = self._get_train_step()
+        td, margin, q_mean, n_labelled = step(
+            tf.convert_to_tensor(np.asarray(s_batch, dtype=np.float32)),
+            tf.convert_to_tensor(np.asarray(a_batch, dtype=np.int32).reshape(-1)),
+            tf.convert_to_tensor(np.asarray(r_batch, dtype=np.float32).reshape(-1)),
+            tf.convert_to_tensor(np.asarray(d_batch, dtype=np.float32).reshape(-1)),
+            tf.convert_to_tensor(np.asarray(s2_batch, dtype=np.float32)),
+            tf.convert_to_tensor(np.asarray(labels, dtype=np.int32).reshape(-1)))
+        self._n_updates = getattr(self, "_n_updates", 0) + 1
+        self.last_train_stats = {"td_loss": float(td), "margin_loss": float(margin), "q_mean": float(q_mean),
+                                 "n_labelled": int(n_labelled), "update": self._n_updates}
+        return float(td) + tp.rule_weight * float(margin)
+
+    def _get_train_step(self):
+        """The update of :meth:`train`, compiled once (keyed on the networks, like :meth:`target_train`)"""
+        key = (id(self._model), id(self._target_model), id(self._optimizer_model))
+        if getattr(self, "_train_step", None) is not None and self._train_step[0] == key:
+            return self._train_step[1]
+        tp = self._training_param
+        model, target, optimizer = self._model, self._target_model, self._optimizer_model
+        gamma = float(tp.discount_factor)
+        delta = float(tp.huber_delta)
+        clip = None if tp.max_global_norm_grad is None else float(tp.max_global_norm_grad)
+        weight, margin_value = float(tp.rule_weight), float(tp.rule_margin)
+        n_actions = int(self._action_size)
+
+        @tf.function
+        def step(s, a, r, d, s2, labels):
+            # Double DQN: the next action is chosen by the trained network, valued by the target network
+            next_a = tf.argmax(model(s2, training=False), axis=1, output_type=tf.int32)
+            next_q = tf.gather(target(s2, training=False), next_a, axis=1, batch_dims=1)
+            y = tf.stop_gradient(r + gamma * (1. - d) * next_q)
+            with tf.GradientTape() as tape:
+                q = model(s, training=True)
+                q_a = tf.gather(q, a, axis=1, batch_dims=1)
+                err = y - q_a
+                if delta > 0:
+                    abs_err = tf.abs(err)
+                    quad = tf.minimum(abs_err, delta)
+                    td = tf.reduce_mean(0.5 * tf.square(quad) + delta * (abs_err - quad))
+                else:
+                    td = tf.reduce_mean(tf.square(err))
+                has_label = tf.cast(labels >= 0, tf.float32)
+                n_labelled = tf.reduce_sum(has_label)
+                if weight > 0:
+                    safe_labels = tf.maximum(labels, 0)
+                    margins = margin_value * (1. - tf.one_hot(safe_labels, n_actions))
+                    large_margin = tf.reduce_max(q + margins, axis=1) - tf.gather(q, safe_labels, axis=1,
+                                                                                   batch_dims=1)
+                    margin = tf.reduce_sum(large_margin * has_label) / tf.maximum(n_labelled, 1.)
+                    loss = td + weight * margin
+                else:
+                    margin = tf.constant(0.)
+                    loss = td
+            grads = tape.gradient(loss, model.trainable_variables)
+            if clip is not None:
+                grads, _ = tf.clip_by_global_norm(grads, clip)
+            optimizer.apply_gradients(zip(grads, model.trainable_variables))
+            return td, margin, tf.reduce_mean(q_a), n_labelled
+
+        self._train_step = (key, step)
+        return step
 
     def predict_movement(self, data, epsilon, env=None, obs=None, epsilon2=None, batch_size=None, training=False):
         """Choose the action, epsilon-greedy with an exploration guided by the expert.

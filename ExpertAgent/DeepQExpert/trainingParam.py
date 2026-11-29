@@ -27,6 +27,26 @@ class TrainingParamCustom(TrainingParam):
       substation of the zone studied by the expert (its zone of interest).
     - ``expert_zone_size``: with ``expert_exploration = "zone"``, only the ``expert_zone_size`` substations ranked
       first by the expert are kept in the zone (all of them if 0).
+
+    Learning (the defaults keep the training of l2rpn_baselines):
+
+    - ``huber_delta``: if > 0, the temporal difference error is penalised with a Huber loss of this threshold instead
+      of the squared error (more robust to large errors).
+    - ``max_global_norm_grad``: if set, the gradients are rescaled so that their global norm is at most this value.
+    - ``bootstrap_truncation``: if 1, an episode stopped by the curriculum (``max_iter``) or by the end of the
+      scenario is not stored as a game over: its last transition keeps the reward of the environment and the value
+      of the next state (with 0, as l2rpn_baselines, it is stored as terminal with the maximum reward).
+
+    Fixed rules (see :mod:`ExpertAgent.DeepQExpert.rules`):
+
+    - ``reconnect``: if 1, a disconnected line is reconnected as soon as it can be (cooldown over, simulation
+      without game over), on top of the action of the network, in training and in evaluation.
+    - ``rule_weight``: if > 0, the rules act as a teacher in the loss (large margin loss of DQfD): when the grid is
+      in its reference topology or can safely go back to it, and when doing so keeps the most loaded line below
+      ``rule_rho_danger``, the Q-value of the rule action (do nothing, or put a substation back on bus 1 if it keeps
+      the most loaded line below ``rule_rho_safe``) is pushed above the others by ``rule_margin``. This term is
+      weighted by ``rule_weight``. When the rules do not solve the situation, the network learns from the reward
+      only.
     """
     _tol_float_equal = float(1e-8)
     EXPERT_EXPLORATIONS = ("actions", "zone")
@@ -35,12 +55,13 @@ class TrainingParamCustom(TrainingParam):
                  "min_observation", "last_step", "num_frames", "update_freq",
                  "min_iter", "max_iter", "update_tensorboard_freq", "save_model_each", "_update_nb_iter",
                  "step_increase_nb_iter", "min_observe", "sample_one_random_action_begin",
-                 "step_for_final_epsilon2", "expert_zone_size"]
+                 "step_for_final_epsilon2", "expert_zone_size", "reconnect", "bootstrap_truncation"]
 
     _float_attr = ["_final_epsilon", "_initial_epsilon", "_final_epsilon2", "_initial_epsilon2",
                    "lr", "lr_decay_steps", "lr_decay_rate", "discount_factor", "tau", "oversampling_rate",
                    "max_global_norm_grad", "max_value_grad", "max_loss",
-                   "expert_rho_threshold", "expert_min_relief"]
+                   "expert_rho_threshold", "expert_min_relief",
+                   "huber_delta", "rule_weight", "rule_margin", "rule_rho_safe", "rule_rho_danger"]
 
     def __init__(self,
                  buffer_size=40000,
@@ -85,6 +106,15 @@ class TrainingParamCustom(TrainingParam):
                  expert_min_relief=0.05,
                  expert_exploration="actions",
                  expert_zone_size=0,
+
+                 # learning and fixed rules, see the class documentation
+                 huber_delta=0.,
+                 bootstrap_truncation=0,
+                 reconnect=0,
+                 rule_weight=0.,
+                 rule_margin=1.,
+                 rule_rho_safe=0.8,
+                 rule_rho_danger=0.95,
                  ):
         super().__init__(buffer_size,minibatch_size,step_for_final_epsilon, min_observation, final_epsilon, initial_epsilon, lr, lr_decay_steps, lr_decay_rate, \
                          num_frames, discount_factor, tau, update_freq, min_iter, max_iter, update_nb_iter, step_increase_nb_iter, update_tensorboard_freq, \
@@ -97,7 +127,22 @@ class TrainingParamCustom(TrainingParam):
         self.expert_min_relief = float(expert_min_relief)
         self.expert_exploration = expert_exploration
         self.expert_zone_size = int(expert_zone_size)
+        self.huber_delta = float(huber_delta)
+        self.bootstrap_truncation = int(bootstrap_truncation)
+        self.reconnect = int(reconnect)
+        self.rule_weight = float(rule_weight)
+        self.rule_margin = float(rule_margin)
+        self.rule_rho_safe = float(rule_rho_safe)
+        self.rule_rho_danger = float(rule_rho_danger)
         self._compute_exp_facto2()
+
+    def custom_training_step(self):
+        """Whether the network is trained with :func:`DeepQ_NN.train` of this package (Huber loss, gradient
+        clipping, rule teacher) rather than with the squared error of l2rpn_baselines"""
+        return self.huber_delta > 0 or self.rule_weight > 0 or self.max_global_norm_grad is not None
+
+    def uses_rules(self):
+        return bool(self.reconnect) or self.rule_weight > 0
 
     @property
     def expert_exploration(self):

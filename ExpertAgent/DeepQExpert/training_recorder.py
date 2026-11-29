@@ -11,6 +11,9 @@ A :class:`TrainingRecorder` passed to :func:`DeepQExpert.train` writes in its ru
   and at every exploration of an expert action (``"reason": "expert"``);
 - ``eval.csv``: every ``eval_every`` steps, the greedy policy (highest Q-value, no exploration, no heuristic) is
   played on fixed scenarios of ``eval_env``; ``eval_do_nothing.csv`` gives the same for "do nothing" as reference.
+  When the agent trains with fixed rules (see :mod:`ExpertAgent.DeepQExpert.rules`), the reconnection of the lines
+  is added to the greedy policy, and ``eval_rules.csv`` gives the rules alone (reconnection, back to the reference
+  topology, else do nothing) as a second reference.
 
 The zone of interest of a snapshot is the one computed by the expert when it was queried for this decision, else it
 is computed only for the snapshot (``"zone_from": "shadow"``), without changing the decision nor the random draws.
@@ -77,7 +80,9 @@ class TrainingRecorder:
     WINDOW_COLUMNS = ["step", "wall_time", "epsilon", "epsilon2", "lr", "loss", "n_exploit", "n_explore_random",
                       "n_explore_expert", "n_stressed", "n_overloaded", "mean_max_rho", "expert_queries",
                       "expert_queries_with_actions", "expert_overload", "expert_preventive", "expert_errors",
-                      "expert_time", "shadow_queries", "shadow_time", "episodes_ended", "cap"]
+                      "expert_time", "shadow_queries", "shadow_time", "episodes_ended", "cap",
+                      "q_max_mean", "td_loss", "margin_loss", "n_labelled", "n_label_revert", "n_exploit_labelled",
+                      "n_rule_agree", "n_reconnect"]
     EVAL_COLUMNS = ["step", "chronic", "survived", "max_steps", "reward", "wall_time"]
 
     def __init__(self,
@@ -119,6 +124,8 @@ class TrainingRecorder:
         self._reset_episode(0)
         self._reset_window()
         self._last_eval_step = None
+        self._last_source = None
+        self._last_update = None
 
     # ------------------------------------------------------------------ files
     def _write_grid(self):
@@ -145,7 +152,7 @@ class TrainingRecorder:
 
     def _reset_window(self):
         self._win = {k: 0 for k in self.WINDOW_COLUMNS}
-        self._win.update(loss=[], max_rho=[], expert_time=0., shadow_time=0.)
+        self._win.update(loss=[], max_rho=[], expert_time=0., shadow_time=0., q_max=[], td_loss=[], margin_loss=[])
 
     # ------------------------------------------------------------------ training hooks
     def start(self, agent):
@@ -157,6 +164,13 @@ class TrainingRecorder:
                 writer.writeheader()
                 for row in rows:
                     writer.writerow(row)
+            if getattr(agent, "rules", None) is not None:
+                rows = self._play("rules", rules=agent.rules)
+                with open(os.path.join(self.run_dir, "eval_rules.csv"), "w", newline="") as f:
+                    writer = csv.DictWriter(f, fieldnames=self.EVAL_COLUMNS)
+                    writer.writeheader()
+                    for row in rows:
+                        writer.writerow(row)
         self.maybe_eval(agent, 0, force=True)
 
     def before_step(self, agent, step, obs, decision, epsilon, epsilon2):
@@ -168,6 +182,9 @@ class TrainingRecorder:
         expert = decision.get("expert")
 
         win = self._win
+        self._last_source = source
+        if decision.get("q_max") is not None:
+            win["q_max"].append(float(decision["q_max"]))
         win[f"n_{source}"] += 1
         self._ep[f"n_{source}"] += 1
         win["max_rho"].append(float(rho.max()))
@@ -228,6 +245,21 @@ class TrainingRecorder:
             self._win["loss"].append(float(loss))
         self._win["lr"] = lr
         self._win["cap"] = cap
+        rules = getattr(agent, "last_rules", None) if getattr(agent, "rules", None) is not None else None
+        if rules:
+            label = rules.get("label", -1)
+            if label >= 0:
+                self._win["n_labelled"] += 1
+                self._win["n_label_revert"] += int(rules.get("label_kind") == "revert")
+                if self._last_source == "exploit":
+                    self._win["n_exploit_labelled"] += 1
+                    self._win["n_rule_agree"] += int(int(action_id) == label)
+            self._win["n_reconnect"] += int(bool(rules.get("reconnected")))
+        stats = getattr(agent.deep_q, "last_train_stats", None) if agent.deep_q is not None else None
+        if stats and stats.get("update") != self._last_update:
+            self._last_update = stats.get("update")
+            self._win["td_loss"].append(stats["td_loss"])
+            self._win["margin_loss"].append(stats["margin_loss"])
 
         if self._pending is not None:
             snap = self._pending
@@ -238,6 +270,9 @@ class TrainingRecorder:
                         distance=zone_distance(self.env, line_status, subs, snap["zone"]),
                         rho_after_max=None if done else round(float(np.max(new_obs.rho)), 3),
                         reward=round(float(reward), 4), done=bool(done))
+            if rules:
+                snap.update(rule_label=int(rules.get("label", -1)), rule_kind=rules.get("label_kind"),
+                            reconnected=bool(rules.get("reconnected")))
             self._decisions.write(json.dumps(snap) + "\n")
             self._decisions.flush()
             self._pending = None
@@ -267,6 +302,9 @@ class TrainingRecorder:
                    lr=None if win["lr"] is None else float(win["lr"]),
                    loss=round(float(np.mean(win["loss"])), 6) if win["loss"] else None,
                    mean_max_rho=round(float(np.mean(win["max_rho"])), 4) if win["max_rho"] else None,
+                   q_max_mean=round(float(np.mean(win["q_max"])), 4) if win["q_max"] else None,
+                   td_loss=round(float(np.mean(win["td_loss"])), 6) if win["td_loss"] else None,
+                   margin_loss=round(float(np.mean(win["margin_loss"])), 6) if win["margin_loss"] else None,
                    expert_time=round(win["expert_time"], 3), shadow_time=round(win["shadow_time"], 3))
         self._windows.write(row)
         if self.verbose:
@@ -297,9 +335,14 @@ class TrainingRecorder:
             print(f"eval at step {step}: survived {np.mean([r['survived'] for r in rows]):.0f} steps on average"
                   f" over {len(rows)} scenarios", flush=True)
 
-    def _play(self, agent):
-        """Play the greedy policy of ``agent`` (do nothing if None) on the evaluation scenarios."""
+    def _play(self, agent, rules=None):
+        """Play the greedy policy of ``agent`` (do nothing if None, the rules alone if ``"rules"``) on the evaluation
+        scenarios. The greedy policy reconnects the lines if the agent trains with this rule."""
         env = self.eval_env
+        if agent is not None and agent != "rules":
+            tp = agent._training_param
+            if getattr(agent, "rules", None) is not None and getattr(tp, "reconnect", 0):
+                rules = agent.rules
         rows = []
         rng_state = np.random.get_state()
         for chronic in self.eval_chronics:
@@ -311,10 +354,14 @@ class TrainingRecorder:
             while survived < self.eval_max_steps:
                 if agent is None:
                     action = env.action_space({})
+                elif agent == "rules":
+                    action = rules.policy(obs)
                 else:
                     state = np.asarray(agent.convert_obs(obs), dtype=np.float32).reshape(1, -1)
                     q_values = np.asarray(agent.deep_q._model.predict_on_batch(state))
                     action = agent.action_space.convert_act(int(np.argmax(q_values[0])))
+                    if rules is not None:
+                        action = rules.with_reconnection(obs, action)[0]
                 obs, reward, done, _ = env.step(action)
                 if done:
                     break

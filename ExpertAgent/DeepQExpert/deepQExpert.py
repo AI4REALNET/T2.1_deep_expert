@@ -18,6 +18,7 @@ from ExpertAgent.DeepQExpert.DeepQ_NN import DeepQ_NN
 from ExpertAgent.DeepQExpert.DeepQ_NNParam import DeepQ_NNParam
 
 from ExpertAgent.DeepQExpert.heuristics import RecoPowerlineModule, RecoverInitTopoModule, TopoNNTopKModule
+from ExpertAgent.DeepQExpert.rules import GridRules, NO_LABEL
 
 
 DEFAULT_NAME = "DeepQExpert"
@@ -57,6 +58,9 @@ class DeepQExpert(DeepQAgentCustom):
         self.topo_search = TopoNNTopKModule(self.action_space, self, top_k=20)
         self.rho_danger = 0.99
         self.rho_safe = 0.9
+        # fixed rules of the training (reconnection, teacher), see ExpertAgent.DeepQExpert.rules
+        self.rules = None
+        self.last_rules = {}
         
         if load_path is not None:
             self.load(load_path)
@@ -190,6 +194,13 @@ class DeepQExpert(DeepQAgentCustom):
         all_actions = self.get_all_actions(env.action_space, self.filter_action_fun, self.kwargs_converters)
         if self.deep_q is not None:
             self.deep_q._set_all_actions(all_actions)
+        tp_custom = self._training_param if isinstance(self._training_param, TrainingParamCustom) else None
+        use_reconnect = tp_custom is not None and bool(tp_custom.reconnect)
+        use_teacher = tp_custom is not None and tp_custom.rule_weight > 0
+        bootstrap_truncation = tp_custom is not None and bool(tp_custom.bootstrap_truncation)
+        self.rules = GridRules(env.action_space, all_actions, tp_custom.rule_rho_safe, tp_custom.rule_rho_danger) \
+            if (use_reconnect or use_teacher) else None
+        self._current_label = NO_LABEL
 
         self._init_replay_buffer()
 
@@ -315,6 +326,15 @@ class DeepQExpert(DeepQAgentCustom):
                     # yeah it's a pain
                     act = act[0]
 
+                # fixed rules: label of the teacher and reconnection, from the current observation
+                if self.rules is not None and self.__nb_env == 1:
+                    label, label_kind = self.rules.teacher(obs) if use_teacher else (NO_LABEL, None)
+                    reconnected = False
+                    if use_reconnect:
+                        act, reconnected = self.rules.with_reconnection(obs, act)
+                    self._current_label = label
+                    self.last_rules = {"label": int(label), "label_kind": label_kind, "reconnected": reconnected}
+
                 temp_observation_obj, temp_reward, temp_done, info = env.step(act)
                 # the curriculum of the training stops the episode after this step (see _update_loop)
                 capped = (not temp_done) and self._curr_iter_env >= self._max_iter_env_
@@ -333,8 +353,14 @@ class DeepQExpert(DeepQAgentCustom):
                 done, reward, total_reward, alive_frame, epoch_num \
                     = self._update_loop(done, temp_reward, temp_done, alive_frame, total_reward, reward, epoch_num)
 
-                # update the replay buffer
-                self._store_new_state(initial_state_cpy, pm_i, reward, done, new_state)
+                # update the replay buffer. An episode stopped by the curriculum or the end of the scenario is not a
+                # game over: with bootstrap_truncation, its last transition keeps its reward and its next state value
+                store_reward, store_done = reward, done
+                if bootstrap_truncation and self.__nb_env == 1 \
+                        and (capped or (env_done and not info[0].get("exception"))):
+                    store_reward = np.array([env_reward], dtype=np.float32)
+                    store_done = np.array([False])
+                self._store_new_state(initial_state_cpy, pm_i, store_reward, store_done, new_state)
 
                 # now train the model
                 if not self._train_model(training_step):

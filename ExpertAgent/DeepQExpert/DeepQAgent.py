@@ -1,7 +1,10 @@
 import os
+import copy
+import random
 import numpy as np
 from grid2op.Converter import IdToAct
 from l2rpn_baselines.utils.deepQAgent import DeepQAgent
+from l2rpn_baselines.utils.replayBuffer import ReplayBuffer
 
 from ExpertAgent.DeepQExpert.trainingParam import TrainingParamCustom
 
@@ -10,6 +13,26 @@ try:
     _CAN_USE_TENSORFLOW = True
 except ImportError:
     _CAN_USE_TENSORFLOW = False
+
+class LabelledReplayBuffer(ReplayBuffer):
+    """The replay buffer of l2rpn_baselines, where each transition also keeps the label of the rules (the action
+    the rules would take, -1 if none, see :mod:`ExpertAgent.DeepQExpert.rules`). The sampling is the same."""
+
+    def add(self, s, a, r, d, s2, label=-1):
+        if np.any(~np.isfinite(s)) or np.any(~np.isfinite(s2)) or np.any(~np.isfinite(r)):
+            raise RuntimeError("Infinite value somwhere in at least one of the state")
+        experience = copy.deepcopy((s, a, r, d, s2, int(label)))
+        if self.count < self.buffer_size:
+            self.buffer.append(experience)
+            self.count += 1
+        else:
+            self.buffer.popleft()
+            self.buffer.append(experience)
+
+    def sample(self, batch_size):
+        batch = random.sample(self.buffer, min(self.count, batch_size))
+        return tuple(map(np.array, zip(*batch)))
+
 
 class DeepQAgentCustom(DeepQAgent):
     def __init__(self,
@@ -72,6 +95,41 @@ class DeepQAgentCustom(DeepQAgent):
             conv_path = os.path.join(tmp_me, "{}.npy".format(nm_attr))
             if os.path.exists(conv_path):
                 setattr(self, nm_attr, np.load(file=conv_path))
+
+    def _init_replay_buffer(self):
+        """The buffer of l2rpn_baselines, or one that keeps the labels of the rules when they teach the network"""
+        tp = self._training_param
+        if isinstance(tp, TrainingParamCustom) and tp.rule_weight > 0:
+            self.replay_buffer = LabelledReplayBuffer(tp.buffer_size)
+        else:
+            super()._init_replay_buffer()
+
+    def _store_new_state(self, initial_state, predict_movement_int, reward, done, new_state):
+        """Same as l2rpn_baselines, with the label of the rules (:attr:`_current_label`) if the buffer keeps them"""
+        if not isinstance(self.replay_buffer, LabelledReplayBuffer):
+            return super()._store_new_state(initial_state, predict_movement_int, reward, done, new_state)
+        label = getattr(self, "_current_label", -1)
+        for i_s, pm_i, rew, d, ns in zip(initial_state, predict_movement_int, reward, done, new_state):
+            self.replay_buffer.add(i_s, pm_i, rew, d, ns, label)
+
+    def _train_model(self, training_step):
+        """Same as l2rpn_baselines, with the training step of :class:`DeepQ_NN` when it is customised (Huber loss,
+        gradient clipping, rule teacher)"""
+        tp = self._training_param
+        if not (isinstance(tp, TrainingParamCustom) and tp.custom_training_step()):
+            return super()._train_model(training_step)
+        tp.tell_step(training_step)
+        if training_step > max(tp.min_observation, tp.minibatch_size) and tp.do_train():
+            batch = self.replay_buffer.sample(tp.minibatch_size)
+            labels = batch[5] if len(batch) > 5 else None
+            loss = self.deep_q.train(*batch[:5], labels=labels)
+            optimizer = self.deep_q._optimizer_model
+            self.train_lr = float(np.asarray(optimizer.learning_rate))
+            if not np.isfinite(loss):
+                return False
+            self.deep_q.target_train()
+            self._losses[training_step:] = loss
+        return True
 
     def _fill_vectors(self, training_param):
         self._vector_size  = self.nb_ * training_param.update_tensorboard_freq

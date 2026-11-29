@@ -78,6 +78,31 @@ def parse_args(argv=None):
                           help="l2rpn: grid2op L2RPNReward (as the released model); l2rpn_scaled: the same divided "
                                "by the number of lines; margin: margin of the most loaded line, -1 at game over "
                                "(see ExpertAgent/DeepQExpert/rewards.py)")
+    learning.add_argument("--sizes", default="800,800,800,494,494,494",
+                          help="comma separated sizes of the hidden layers (default: as the released model)")
+    learning.add_argument("--tau", type=float, default=0.01,
+                          help="rate of the update of the target network after each update of the network")
+    learning.add_argument("--huber_delta", type=float, default=0.,
+                          help="if > 0, Huber loss of this threshold instead of the squared error")
+    learning.add_argument("--max_grad_norm", type=float, default=None,
+                          help="if set, the global norm of the gradients is clipped to this value")
+    learning.add_argument("--bootstrap_truncation", action="store_true",
+                          help="an episode stopped by the curriculum or the end of the scenario is not stored as a "
+                               "game over (default: stored as a game over with the maximum reward, as l2rpn_baselines)")
+
+    rules = parser.add_argument_group("fixed rules (same for all variants, see ExpertAgent/DeepQExpert/rules.py)")
+    rules.add_argument("--reconnect", action="store_true",
+                       help="reconnect a disconnected line as soon as possible, on top of the action of the network "
+                            "(training and evaluation)")
+    rules.add_argument("--rule_weight", type=float, default=0.,
+                       help="if > 0, the rules teach the network: weight of the large margin loss towards the rule "
+                            "action (do nothing, or back to the reference topology)")
+    rules.add_argument("--rule_margin", type=float, default=1.,
+                       help="margin of the rule action over the other Q-values (in reward units)")
+    rules.add_argument("--rule_rho_safe", type=float, default=0.8,
+                       help="a substation is put back in its reference topology if the max rho stays below this value")
+    rules.add_argument("--rule_rho_danger", type=float, default=0.95,
+                       help="the rules give a label only if their action keeps the max rho below this value")
 
     recording = parser.add_argument_group("recording")
     recording.add_argument("--window", type=int, default=1000, help="steps per row of windows.csv")
@@ -207,6 +232,17 @@ def main(argv=None):
     tp.expert_min_relief = args.expert_min_relief
     tp.expert_exploration = "zone" if args.variant == "zone" else "actions"
     tp.expert_zone_size = args.expert_zone_size
+    # learning and fixed rules
+    tp.tau = args.tau
+    tp.huber_delta = args.huber_delta
+    tp.max_global_norm_grad = args.max_grad_norm
+    tp.bootstrap_truncation = int(args.bootstrap_truncation)
+    tp.reconnect = int(args.reconnect)
+    tp.rule_weight = args.rule_weight
+    tp.rule_margin = args.rule_margin
+    tp.rule_rho_safe = args.rule_rho_safe
+    tp.rule_rho_danger = args.rule_rho_danger
+    sizes = [int(x) for x in args.sizes.split(",") if x.strip()]
 
     li_attr_obs_X = [a.strip() for a in args.obs_attrs.split(",") if a.strip()]
     known = list(env.observation_space.attr_list_vect)
@@ -214,8 +250,8 @@ def main(argv=None):
     if unknown:
         raise SystemExit(f"error: unknown observation attributes {unknown}, choose among {known}")
     kwargs_archi = {"observation_size": DeepQ_NNParam.get_obs_size(env, li_attr_obs_X),
-                    "sizes": [800, 800, 800, 494, 494, 494],
-                    "activs": ["relu" for _ in range(6)],
+                    "sizes": sizes,
+                    "activs": ["relu" for _ in sizes],
                     "list_attr_obs": li_attr_obs_X}
     kwargs_converters = {"all_actions": None, "set_line_status": False, "change_line_status": False,
                          "change_bus_vect": False, "set_topo_vect": True, "redispatch": False,
