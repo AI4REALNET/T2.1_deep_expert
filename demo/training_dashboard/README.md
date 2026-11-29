@@ -96,6 +96,7 @@ Each call trains one agent and writes it in `local_data/l2rpn_case14_sandbox/Dee
 | `--rule_margin` | 1 | margin of the rule action over the other Q-values, in reward units |
 | `--rule_rho_safe` | 0.8 | a substation is put back in its reference topology if the max $\rho$ stays below this value |
 | `--rule_rho_danger` | 0.95 | the rules give a label only if their action keeps the max $\rho$ below this value |
+| `--epsilon_unlabelled` | none | exploration that depends on the state: in the states without label, explore with probability $\max(\varepsilon, \text{this value})$ |
 | `--eval_every` | 20000 | steps between two evaluations of the greedy policy |
 | `--snapshot_every` | 250 | steps between two sampled decisions (see below) |
 
@@ -140,6 +141,17 @@ variants:
 The evaluation plays the greedy network alone (plus the reconnection with `--reconnect`): the dashboard shows what the
 network has learned. "Rules alone" (reconnection, back to the reference topology, else do nothing) is a second
 reference, next to "do nothing": the network has to beat it.
+
+**Exploration that depends on the state** (`--epsilon_unlabelled`). In the pilots (500k steps, 3 seeds), the teacher
+makes the training stable: the greedy network takes the rule action in 90 to 97% of the labelled states and survives
+at least as long as "do nothing" (1026 to 1166 steps on average at the end, against 1026), while without the teacher
+it falls to 300 to 500 steps. Its gains come from the few states without label (about 2% of the states after 100k
+steps: overloads that the rules do not relieve), for instance scenario 0003 (1083 steps instead of 2). But
+$\varepsilon$ is then 0.01, so the agent hardly explores there. With `--epsilon_unlabelled 0.3`, it explores with
+probability $\max(\varepsilon, 0.3)$ in the states without label, and with $\varepsilon$ elsewhere, where the
+teacher already says what to do. $\varepsilon_2$ applies to these explorations: the expert and zone variants are then
+compared where the rules stop. `windows.csv` counts these states (`n_unlabelled`) and the explorations made there
+(`n_explore_unlabelled`).
 
 ### Reward
 
@@ -199,6 +211,11 @@ over. The rewards are defined in [`ExpertAgent/DeepQExpert/rewards.py`](../../Ex
    VARIANTS="baseline" SEEDS="0 1 2" sbatch --array=0-2 demo/training_dashboard/slurm_train.sh $COMMON \
        --obs_attrs rho,topo_vect,line_status --study rules_obs
    ```
+   The comparison of the 3 variants (15 runs) with the exploration that depends on the state:
+   ```bash
+   sbatch demo/training_dashboard/slurm_train.sh $COMMON --obs_attrs rho,topo_vect,line_status \
+       --epsilon_unlabelled 0.3 --study targeted
+   ```
    Each run prints one line every 1000 steps in `slurm_logs/`, and `run.json` gives its status
    (`running`, `finished` or `failed: ...`).
 
@@ -224,7 +241,7 @@ A run cannot be resumed: if a job reaches its time limit, train it again with `-
 | `run.json` | variant, seed, all the parameters, git commit, host, status and duration |
 | `grid.json` | the grid (substations, lines, layout), to draw it without grid2op |
 | `episodes.csv` | one row per training episode: length, reward, how it ended (`game_over`, or `cap` when the curriculum of the training stops it), scenario, number of actions exploited / explored at random / explored from the expert |
-| `windows.csv` | one row per 1000 steps: $\varepsilon$, $\varepsilon_2$, loss, explorations, stressed states, expert queries and their time; mean highest Q-value of the decisions; with the rules: temporal difference and margin losses, labelled steps (`n_labelled`, `n_label_revert`), greedy decisions on a labelled step and those taking the label (`n_exploit_labelled`, `n_rule_agree`), reconnections |
+| `windows.csv` | one row per 1000 steps: $\varepsilon$, $\varepsilon_2$, loss, explorations, stressed states, expert queries and their time; mean highest Q-value of the decisions; with the rules: temporal difference and margin losses, labelled steps (`n_labelled`, `n_label_revert`), greedy decisions on a labelled step and those taking the label (`n_exploit_labelled`, `n_rule_agree`), reconnections, states without label and explorations there (`n_unlabelled`, `n_explore_unlabelled`) |
 | `decisions.jsonl` | snapshots of single decisions: state of the grid ($\rho$, lines in service), action, how it was chosen, zone of interest of the expert, distance between the action and the zone; with the rules, their label and whether a line was reconnected |
 | `eval.csv` | every `--eval_every` steps, the greedy policy (no exploration, with the reconnection if `--reconnect`) played on 10 fixed scenarios for one week (2016 steps): steps survived and reward |
 | `eval_do_nothing.csv` | the same for "do nothing", as reference |

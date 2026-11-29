@@ -103,6 +103,10 @@ def parse_args(argv=None):
                        help="a substation is put back in its reference topology if the max rho stays below this value")
     rules.add_argument("--rule_rho_danger", type=float, default=0.95,
                        help="the rules give a label only if their action keeps the max rho below this value")
+    rules.add_argument("--epsilon_unlabelled", type=float, default=None,
+                       help="exploration that depends on the state: in the states where the rules give no label, "
+                            "the agent explores with probability max(epsilon, this value), elsewhere with epsilon; "
+                            "default: epsilon everywhere")
 
     recording = parser.add_argument_group("recording")
     recording.add_argument("--window", type=int, default=1000, help="steps per row of windows.csv")
@@ -242,6 +246,7 @@ def main(argv=None):
     tp.rule_margin = args.rule_margin
     tp.rule_rho_safe = args.rule_rho_safe
     tp.rule_rho_danger = args.rule_rho_danger
+    tp.epsilon_unlabelled = -1. if args.epsilon_unlabelled is None else args.epsilon_unlabelled
     sizes = [int(x) for x in args.sizes.split(",") if x.strip()]
 
     li_attr_obs_X = [a.strip() for a in args.obs_attrs.split(",") if a.strip()]

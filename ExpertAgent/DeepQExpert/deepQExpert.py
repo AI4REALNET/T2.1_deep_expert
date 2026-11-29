@@ -196,7 +196,9 @@ class DeepQExpert(DeepQAgentCustom):
             self.deep_q._set_all_actions(all_actions)
         tp_custom = self._training_param if isinstance(self._training_param, TrainingParamCustom) else None
         use_reconnect = tp_custom is not None and bool(tp_custom.reconnect)
-        use_teacher = tp_custom is not None and tp_custom.rule_weight > 0
+        targeted = tp_custom is not None and tp_custom.targeted_exploration()
+        # the label of the rules is needed by the teacher and by the exploration that depends on the state
+        use_teacher = tp_custom is not None and (tp_custom.rule_weight > 0 or targeted)
         bootstrap_truncation = tp_custom is not None and bool(tp_custom.bootstrap_truncation)
         self.rules = GridRules(env.action_space, all_actions, tp_custom.rule_rho_safe, tp_custom.rule_rho_danger) \
             if (use_reconnect or use_teacher) else None
@@ -312,12 +314,21 @@ class DeepQExpert(DeepQAgentCustom):
                 self.epsilon = self._training_param.get_next_epsilon(current_step=training_step)
                 self.epsilon2 = self._training_param.get_next_epsilon2(current_step=training_step)
                 
+                # label of the rules, from the current observation (it does not change the random draws). With
+                # epsilon_unlabelled, the agent explores more where the rules give no label
+                label, label_kind = NO_LABEL, None
+                if self.rules is not None and self.__nb_env == 1 and use_teacher:
+                    label, label_kind = self.rules.teacher(obs)
+                epsilon = self.epsilon
+                if targeted and self.__nb_env == 1 and label == NO_LABEL:
+                    epsilon = max(self.epsilon, self._training_param.epsilon_unlabelled)
+
                 # then we need to predict the next moves. Agents have been adapted to predict a batch of data
-                pm_i, pq_v, act = self._next_move(initial_state, self.epsilon, env, obs, self.epsilon2)
+                pm_i, pq_v, act = self._next_move(initial_state, epsilon, env, obs, self.epsilon2)
                 if recorder is not None:
                     recorder.set_epsilons(self.epsilon, self.epsilon2)
                     recorder.before_step(self, training_step, obs, self.deep_q.last_decision,
-                                         self.epsilon, self.epsilon2)
+                                         epsilon, self.epsilon2)
 
                 # todo store the illegal / ambiguous / ... actions
                 reward, done = self._init_local_train_loop()
@@ -326,14 +337,14 @@ class DeepQExpert(DeepQAgentCustom):
                     # yeah it's a pain
                     act = act[0]
 
-                # fixed rules: label of the teacher and reconnection, from the current observation
+                # fixed rule: reconnection, from the current observation
                 if self.rules is not None and self.__nb_env == 1:
-                    label, label_kind = self.rules.teacher(obs) if use_teacher else (NO_LABEL, None)
                     reconnected = False
                     if use_reconnect:
                         act, reconnected = self.rules.with_reconnection(obs, act)
                     self._current_label = label
-                    self.last_rules = {"label": int(label), "label_kind": label_kind, "reconnected": reconnected}
+                    self.last_rules = {"label": int(label), "label_kind": label_kind, "reconnected": reconnected,
+                                       "teacher": use_teacher, "epsilon": float(epsilon)}
 
                 temp_observation_obj, temp_reward, temp_done, info = env.step(act)
                 # the curriculum of the training stops the episode after this step (see _update_loop)

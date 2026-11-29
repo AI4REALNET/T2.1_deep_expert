@@ -82,7 +82,7 @@ class TrainingRecorder:
                       "expert_queries_with_actions", "expert_overload", "expert_preventive", "expert_errors",
                       "expert_time", "shadow_queries", "shadow_time", "episodes_ended", "cap",
                       "q_max_mean", "td_loss", "margin_loss", "n_labelled", "n_label_revert", "n_exploit_labelled",
-                      "n_rule_agree", "n_reconnect"]
+                      "n_rule_agree", "n_reconnect", "n_unlabelled", "n_explore_unlabelled"]
     EVAL_COLUMNS = ["step", "chronic", "survived", "max_steps", "reward", "wall_time"]
 
     def __init__(self,
@@ -248,6 +248,9 @@ class TrainingRecorder:
         rules = getattr(agent, "last_rules", None) if getattr(agent, "rules", None) is not None else None
         if rules:
             label = rules.get("label", -1)
+            if rules.get("teacher") and label < 0:
+                self._win["n_unlabelled"] += 1
+                self._win["n_explore_unlabelled"] += int(self._last_source != "exploit")
             if label >= 0:
                 self._win["n_labelled"] += 1
                 self._win["n_label_revert"] += int(rules.get("label_kind") == "revert")

@@ -47,6 +47,10 @@ class TrainingParamCustom(TrainingParam):
       the most loaded line below ``rule_rho_safe``) is pushed above the others by ``rule_margin``. This term is
       weighted by ``rule_weight``. When the rules do not solve the situation, the network learns from the reward
       only.
+    - ``epsilon_unlabelled``: if >= 0, exploration that depends on the state: in the states where the rules give no
+      label (they do not solve the situation), the agent explores with probability
+      ``max(epsilon, epsilon_unlabelled)`` (with the expert with probability ``epsilon2``, as usual). In the other states, ``epsilon`` is used: the
+      teacher already says what to do there. Disabled if < 0.
     """
     _tol_float_equal = float(1e-8)
     EXPERT_EXPLORATIONS = ("actions", "zone")
@@ -61,7 +65,8 @@ class TrainingParamCustom(TrainingParam):
                    "lr", "lr_decay_steps", "lr_decay_rate", "discount_factor", "tau", "oversampling_rate",
                    "max_global_norm_grad", "max_value_grad", "max_loss",
                    "expert_rho_threshold", "expert_min_relief",
-                   "huber_delta", "rule_weight", "rule_margin", "rule_rho_safe", "rule_rho_danger"]
+                   "huber_delta", "rule_weight", "rule_margin", "rule_rho_safe", "rule_rho_danger",
+                   "epsilon_unlabelled"]
 
     def __init__(self,
                  buffer_size=40000,
@@ -115,6 +120,7 @@ class TrainingParamCustom(TrainingParam):
                  rule_margin=1.,
                  rule_rho_safe=0.8,
                  rule_rho_danger=0.95,
+                 epsilon_unlabelled=-1.,
                  ):
         super().__init__(buffer_size,minibatch_size,step_for_final_epsilon, min_observation, final_epsilon, initial_epsilon, lr, lr_decay_steps, lr_decay_rate, \
                          num_frames, discount_factor, tau, update_freq, min_iter, max_iter, update_nb_iter, step_increase_nb_iter, update_tensorboard_freq, \
@@ -134,6 +140,7 @@ class TrainingParamCustom(TrainingParam):
         self.rule_margin = float(rule_margin)
         self.rule_rho_safe = float(rule_rho_safe)
         self.rule_rho_danger = float(rule_rho_danger)
+        self.epsilon_unlabelled = float(epsilon_unlabelled)
         self._compute_exp_facto2()
 
     def custom_training_step(self):
@@ -142,7 +149,11 @@ class TrainingParamCustom(TrainingParam):
         return self.huber_delta > 0 or self.rule_weight > 0 or self.max_global_norm_grad is not None
 
     def uses_rules(self):
-        return bool(self.reconnect) or self.rule_weight > 0
+        return bool(self.reconnect) or self.rule_weight > 0 or self.targeted_exploration()
+
+    def targeted_exploration(self):
+        """Whether the exploration depends on the label of the rules (see ``epsilon_unlabelled``)"""
+        return self.epsilon_unlabelled is not None and self.epsilon_unlabelled >= 0
 
     @property
     def expert_exploration(self):

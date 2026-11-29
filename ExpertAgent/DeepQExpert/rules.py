@@ -94,18 +94,29 @@ class GridRules:
 
     @_keep_rng
     def with_reconnection(self, obs, action):
-        """``action`` plus the reconnection of a line if one can be reconnected. Returns (action, reconnected). If the
-        combination is illegal or ambiguous, ``action`` is played alone (the line waits for the next step)."""
+        """``action`` plus the reconnection of a line if one can be reconnected. Returns (action, reconnected).
+
+        If the combination is illegal or ambiguous (for instance two line status changes: a topology action that
+        sets the bus of the end of another disconnected line reconnects it), ``action`` is played alone and the line
+        waits for the next step; but if ``action`` alone is refused too (the environment would replace it by do
+        nothing), the reconnection is played alone."""
         reco = self.reconnection(obs)
         if reco is None:
             return action, False
         if action == self._do_nothing:
             return reco, True
         combined = action + reco
-        _, _, _, info = obs.simulate(combined, time_step=1)
-        if info.get("is_illegal", False) or info.get("is_ambiguous", False):
+        if self._is_valid(obs, combined):
+            return combined, True
+        if self._is_valid(obs, action):
             return action, False
-        return combined, True
+        return reco, True
+
+    @staticmethod
+    def _is_valid(obs, action):
+        """Whether ``action`` is legal and not ambiguous from ``obs`` (simulated)"""
+        _, _, _, info = obs.simulate(action, time_step=1)
+        return not info.get("is_illegal", False) and not info.get("is_ambiguous", False)
 
     # ------------------------------------------------------------------ teacher
     @_keep_rng
