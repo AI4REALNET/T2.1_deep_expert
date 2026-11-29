@@ -36,6 +36,9 @@ class TrainingParamCustom(TrainingParam):
     - ``bootstrap_truncation``: if 1, an episode stopped by the curriculum (``max_iter``) or by the end of the
       scenario is not stored as a game over: its last transition keeps the reward of the environment and the value
       of the next state (with 0, as l2rpn_baselines, it is stored as terminal with the maximum reward).
+    - ``n_step``: if > 1, n-step returns: the target of a transition is the discounted sum of the next ``n_step``
+      rewards plus ``discount_factor ** n_step`` times the value of the state reached ``n_step`` steps later (less
+      at the end of an episode). A game over a few steps after an action then reaches its Q-value in one update.
 
     Fixed rules (see :mod:`ExpertAgent.DeepQExpert.rules`):
 
@@ -56,6 +59,11 @@ class TrainingParamCustom(TrainingParam):
       ``"zone"`` (the same among the actions of the zone of the expert, see ``expert_zone_size``) or ``"oracle"``
       (the same among all the actions of the agent). The label is given only if this action does better than do
       nothing in simulation. It needs ``rule_weight`` > 0 (same loss as the labels of the rules).
+    - ``teacher_horizon``: if > 0, the teacher of the states without label judges an action over this number of
+      steps instead of the next one: the ``teacher_top`` candidates of lowest simulated maximum rho are played, then
+      do nothing, with the real next injections of the scenario (the teacher sees the future, the network does not).
+      The label is the candidate that survives the most steps, then of lowest maximum rho over them, if it does
+      better than do nothing over the same steps.
     """
     _tol_float_equal = float(1e-8)
     EXPERT_EXPLORATIONS = ("actions", "zone")
@@ -65,7 +73,8 @@ class TrainingParamCustom(TrainingParam):
                  "min_observation", "last_step", "num_frames", "update_freq",
                  "min_iter", "max_iter", "update_tensorboard_freq", "save_model_each", "_update_nb_iter",
                  "step_increase_nb_iter", "min_observe", "sample_one_random_action_begin",
-                 "step_for_final_epsilon2", "expert_zone_size", "reconnect", "bootstrap_truncation"]
+                 "step_for_final_epsilon2", "expert_zone_size", "reconnect", "bootstrap_truncation",
+                 "n_step", "teacher_horizon", "teacher_top"]
 
     _float_attr = ["_final_epsilon", "_initial_epsilon", "_final_epsilon2", "_initial_epsilon2",
                    "lr", "lr_decay_steps", "lr_decay_rate", "discount_factor", "tau", "oversampling_rate",
@@ -121,6 +130,7 @@ class TrainingParamCustom(TrainingParam):
                  # learning and fixed rules, see the class documentation
                  huber_delta=0.,
                  bootstrap_truncation=0,
+                 n_step=1,
                  reconnect=0,
                  rule_weight=0.,
                  rule_margin=1.,
@@ -128,6 +138,8 @@ class TrainingParamCustom(TrainingParam):
                  rule_rho_danger=0.95,
                  epsilon_unlabelled=-1.,
                  unlabelled_teacher="none",
+                 teacher_horizon=0,
+                 teacher_top=5,
                  ):
         super().__init__(buffer_size,minibatch_size,step_for_final_epsilon, min_observation, final_epsilon, initial_epsilon, lr, lr_decay_steps, lr_decay_rate, \
                          num_frames, discount_factor, tau, update_freq, min_iter, max_iter, update_nb_iter, step_increase_nb_iter, update_tensorboard_freq, \
@@ -149,6 +161,11 @@ class TrainingParamCustom(TrainingParam):
         self.rule_rho_danger = float(rule_rho_danger)
         self.epsilon_unlabelled = float(epsilon_unlabelled)
         self.unlabelled_teacher = unlabelled_teacher
+        self.n_step = int(n_step)
+        self.teacher_horizon = int(teacher_horizon)
+        self.teacher_top = int(teacher_top)
+        if self.n_step < 1:
+            raise ValueError(f"n_step should be at least 1, not {n_step}")
         self._compute_exp_facto2()
 
     @property
@@ -163,8 +180,9 @@ class TrainingParamCustom(TrainingParam):
 
     def custom_training_step(self):
         """Whether the network is trained with :func:`DeepQ_NN.train` of this package (Huber loss, gradient
-        clipping, rule teacher) rather than with the squared error of l2rpn_baselines"""
-        return self.huber_delta > 0 or self.rule_weight > 0 or self.max_global_norm_grad is not None
+        clipping, rule teacher, n-step returns) rather than with the squared error of l2rpn_baselines"""
+        return self.huber_delta > 0 or self.rule_weight > 0 or self.max_global_norm_grad is not None \
+            or self.n_step > 1
 
     def uses_rules(self):
         return bool(self.reconnect) or self.rule_weight > 0 or self.targeted_exploration()

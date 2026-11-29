@@ -113,7 +113,8 @@ class DeepQ_NN(BaseDeepQ):
             self._target_update = (key, update)
         self._target_update[1](tf.constant(tau, dtype=tf.float32))
 
-    def train(self, s_batch, a_batch, r_batch, d_batch, s2_batch, tf_writer=None, batch_size=None, labels=None):
+    def train(self, s_batch, a_batch, r_batch, d_batch, s2_batch, tf_writer=None, batch_size=None, labels=None,
+              n_steps=None):
         """One update of the network on a minibatch (Double DQN target).
 
         Without Huber loss, gradient clipping nor rule teacher (see :meth:`TrainingParamCustom.custom_training_step`),
@@ -123,6 +124,8 @@ class DeepQ_NN(BaseDeepQ):
             [max_a (Q(s, a) + rule_margin * 1(a != label)) - Q(s, label)]
 
         (large margin loss of DQfD), with ``labels`` the action of the rules or -1 when the rules give no label.
+        With n-step returns (``n_step`` > 1), ``r_batch`` is the discounted sum of ``n_steps`` rewards and the value
+        of ``s2_batch`` is discounted by ``discount_factor ** n_steps``.
         The statistics of the last update are kept in :attr:`last_train_stats`.
         """
         tp = self._training_param
@@ -131,6 +134,8 @@ class DeepQ_NN(BaseDeepQ):
                                  batch_size=batch_size)
         if labels is None:
             labels = np.full(len(a_batch), -1, dtype=np.int32)
+        if n_steps is None:
+            n_steps = np.ones(len(a_batch), dtype=np.float32)
         step = self._get_train_step()
         td, margin, q_mean, n_labelled = step(
             tf.convert_to_tensor(np.asarray(s_batch, dtype=np.float32)),
@@ -138,7 +143,8 @@ class DeepQ_NN(BaseDeepQ):
             tf.convert_to_tensor(np.asarray(r_batch, dtype=np.float32).reshape(-1)),
             tf.convert_to_tensor(np.asarray(d_batch, dtype=np.float32).reshape(-1)),
             tf.convert_to_tensor(np.asarray(s2_batch, dtype=np.float32)),
-            tf.convert_to_tensor(np.asarray(labels, dtype=np.int32).reshape(-1)))
+            tf.convert_to_tensor(np.asarray(labels, dtype=np.int32).reshape(-1)),
+            tf.convert_to_tensor(np.asarray(n_steps, dtype=np.float32).reshape(-1)))
         self._n_updates = getattr(self, "_n_updates", 0) + 1
         self.last_train_stats = {"td_loss": float(td), "margin_loss": float(margin), "q_mean": float(q_mean),
                                  "n_labelled": int(n_labelled), "update": self._n_updates}
@@ -156,13 +162,16 @@ class DeepQ_NN(BaseDeepQ):
         clip = None if tp.max_global_norm_grad is None else float(tp.max_global_norm_grad)
         weight, margin_value = float(tp.rule_weight), float(tp.rule_margin)
         n_actions = int(self._action_size)
+        n_step = int(tp.n_step)
 
         @tf.function
-        def step(s, a, r, d, s2, labels):
+        def step(s, a, r, d, s2, labels, n_steps):
             # Double DQN: the next action is chosen by the trained network, valued by the target network
             next_a = tf.argmax(model(s2, training=False), axis=1, output_type=tf.int32)
             next_q = tf.gather(target(s2, training=False), next_a, axis=1, batch_dims=1)
-            y = tf.stop_gradient(r + gamma * (1. - d) * next_q)
+            # n-step returns: s2 is reached n_steps steps after s
+            discount = tf.pow(gamma, n_steps) if n_step > 1 else gamma
+            y = tf.stop_gradient(r + discount * (1. - d) * next_q)
             with tf.GradientTape() as tape:
                 q = model(s, training=True)
                 q_a = tf.gather(q, a, axis=1, batch_dims=1)

@@ -14,10 +14,13 @@
   over and with the most loaded line below ``rho_danger``. Else (the grid is stressed and the rules do not relieve
   it), there is no label and the network learns from the reward only, unless a teacher of these states is used:
 - :meth:`GridRules.best_action`: in the states without label of the rules, the candidate (actions of the expert,
-  of its zone, or all the actions) of lowest simulated maximum rho, if it does better than do nothing.
+  of its zone, or all the actions) of lowest simulated maximum rho, if it does better than do nothing. With a
+  look-ahead (``teacher_horizon``), the best candidates are judged over several steps (the candidate, then do
+  nothing), with the real next injections of the scenario (:func:`future_injections`): the teacher sees the
+  future, the network does not.
 
-All the simulations are made from the current observation (``obs.simulate``) and do not change the random draws of
-numpy.
+All the simulations are made from the current observation (``obs.simulate`` or a forecast environment built from it)
+and do not change the random draws of numpy.
 """
 from typing import Optional, Tuple
 
@@ -142,20 +145,65 @@ class GridRules:
         return NO_LABEL, None
 
     @_keep_rng
-    def best_action(self, obs, candidate_ids) -> Tuple[int, float, int]:
-        """(id, simulated max rho, number of simulations) of the candidate of lowest simulated maximum rho, if it
-        is lower than the one of do nothing; (NO_LABEL, inf, n) otherwise. Used as label in the states where the
-        rules give none (see ``unlabelled_teacher`` in :class:`TrainingParamCustom`)."""
+    def best_action(self, obs, candidate_ids, future=None, top: int = 5) -> Tuple[int, float, int, int]:
+        """(id, max rho, number of simulations, number of look-ahead steps) of the best candidate, if it does better
+        than do nothing; (NO_LABEL, inf, n, n_steps) otherwise. Used as label in the states where the rules give
+        none (see ``unlabelled_teacher`` in :class:`TrainingParamCustom`).
+
+        - ``future`` None: the candidate of lowest simulated maximum rho at the next step (``obs.simulate``).
+        - ``future`` given (the next injections of the scenario, see :func:`future_injections`): the ``top``
+          candidates of lowest simulated maximum rho at the next step are played, then do nothing, over the rows of
+          ``future`` (a forecast environment built from ``obs``). The best one survives the most steps, then has
+          the lowest maximum rho over these steps; it must do better than do nothing over the same steps. An action
+          that relieves the grid at the next step but leads to a game over a few steps later is not a label.
+        """
         ok, dn_rho, _ = self._simulate(obs, self._do_nothing)
-        best, best_rho, n_sim = NO_LABEL, (dn_rho if ok else np.inf), 1
+        n_sim = 1
+        ranked = []
         for action_id in candidate_ids:
             if action_id == self.do_nothing_id:
                 continue
-            ok, rho, _ = self._simulate(obs, self.all_actions[action_id])
+            ok_a, rho, _ = self._simulate(obs, self.all_actions[action_id])
             n_sim += 1
-            if ok and rho < best_rho:
-                best, best_rho = int(action_id), rho
-        return best, (best_rho if best != NO_LABEL else np.inf), n_sim
+            if ok_a:
+                ranked.append((rho, int(action_id)))
+        if future is None:
+            best, best_rho = NO_LABEL, (dn_rho if ok else np.inf)
+            for rho, action_id in ranked:
+                if rho < best_rho:
+                    best, best_rho = action_id, rho
+            return best, (best_rho if best != NO_LABEL else np.inf), n_sim, 0
+        if not ranked:
+            return NO_LABEL, np.inf, n_sim, 0
+        ranked.sort()
+        forecast_env = obs.get_env_from_external_forecasts(**future, with_maintenance=True)
+        try:
+            n_rows = len(future["load_p"])
+            best_score, n_steps = self._rollout(forecast_env, self._do_nothing, n_rows)
+            best = NO_LABEL
+            for _, action_id in ranked[:max(int(top), 1)]:
+                score, steps = self._rollout(forecast_env, self.all_actions[action_id], n_rows)
+                n_steps += steps
+                if score > best_score:
+                    best, best_score = action_id, score
+        finally:
+            forecast_env.close()
+        return best, (-best_score[1] if best != NO_LABEL else np.inf), n_sim, n_steps
+
+    @staticmethod
+    def _rollout(forecast_env, action, n_rows: int) -> Tuple[Tuple[int, float], int]:
+        """((steps survived, - max rho over these steps), steps played) of ``action`` then do nothing for
+        ``n_rows`` steps in ``forecast_env`` (from its initial state)"""
+        forecast_env.reset()
+        do_nothing = forecast_env.action_space({})
+        survived, max_rho = 0, 0.
+        for step in range(n_rows):
+            sim_obs, _, done, info = forecast_env.step(action if step == 0 else do_nothing)
+            if done or (step == 0 and (info.get("is_illegal") or info.get("is_ambiguous"))):
+                return (survived, -np.inf if survived == 0 else -max_rho), step + 1
+            survived += 1
+            max_rho = max(max_rho, float(np.max(sim_obs.rho)))
+        return (survived, -max_rho), n_rows
 
     def policy(self, obs):
         """The rules alone (for the evaluation): reconnection, else back to the reference topology, else do
@@ -165,3 +213,23 @@ class GridRules:
         return self.with_reconnection(obs, action)[0]
 
     _keep_rng = staticmethod(_keep_rng)
+
+
+def future_injections(env, obs, horizon: int):
+    """The injections of the next ``horizon`` steps of the scenario played by ``env`` (dict of arrays for
+    :meth:`BaseObservation.get_env_from_external_forecasts`), None if they cannot be read or are not aligned with
+    ``obs``. This is privileged information: it is used by the teacher only (to judge an action over several
+    steps), never by the network."""
+    if horizon <= 0:
+        return None
+    try:
+        data = env.chronics_handler.real_data.data
+        i = int(data.current_index)
+        if not np.allclose(data.load_p[i], obs.load_p, atol=1e-3):
+            return None
+        rows = slice(i + 1, i + 1 + int(horizon))
+        future = {"load_p": data.load_p[rows], "load_q": data.load_q[rows],
+                  "gen_p": data.prod_p[rows], "gen_v": data.prod_v[rows]}
+    except (AttributeError, IndexError, TypeError):
+        return None
+    return future if len(future["load_p"]) > 0 else None

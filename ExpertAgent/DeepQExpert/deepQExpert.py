@@ -19,7 +19,7 @@ from ExpertAgent.DeepQExpert.DeepQ_NN import DeepQ_NN
 from ExpertAgent.DeepQExpert.DeepQ_NNParam import DeepQ_NNParam
 
 from ExpertAgent.DeepQExpert.heuristics import RecoPowerlineModule, RecoverInitTopoModule, TopoNNTopKModule
-from ExpertAgent.DeepQExpert.rules import GridRules, NO_LABEL
+from ExpertAgent.DeepQExpert.rules import GridRules, NO_LABEL, future_injections
 
 
 DEFAULT_NAME = "DeepQExpert"
@@ -237,6 +237,8 @@ class DeepQExpert(DeepQAgentCustom):
         else:
             self.__nb_env = 1
             self._set_nb_env(1)
+        if tp_custom is not None and tp_custom.n_step > 1 and self.__nb_env != 1:
+            raise ValueError("n_step > 1 works with a single environment only")
 
         self.init_obs_extraction(env.observation_space)
 
@@ -383,6 +385,7 @@ class DeepQExpert(DeepQAgentCustom):
                         and (capped or (env_done and not info[0].get("exception"))):
                     store_reward = np.array([env_reward], dtype=np.float32)
                     store_done = np.array([False])
+                self._episode_end = bool(done[0])  # the n-step returns stop at the end of the episode
                 self._store_new_state(initial_state_cpy, pm_i, store_reward, store_done, new_state)
 
                 # now train the model
@@ -414,7 +417,8 @@ class DeepQExpert(DeepQAgentCustom):
 
     def _teach_unlabelled(self, env, obs, kind):
         """Label of a state where the rules give none (see ``unlabelled_teacher`` in :class:`TrainingParamCustom`):
-        the candidate of lowest simulated maximum rho if it does better than do nothing. Returns (label, kind,
+        the candidate of lowest simulated maximum rho if it does better than do nothing, judged over
+        ``teacher_horizon`` steps if > 0 (with the real next injections of the scenario). Returns (label, kind,
         info). The expert knowledge is kept for the exploration of the same step."""
         start = time.perf_counter()
         expert = None
@@ -425,8 +429,10 @@ class DeepQExpert(DeepQAgentCustom):
             self.deep_q.set_pending_expert(obs, expert)
             # the actions of the expert, or of its zone for the zone variant (expert_exploration = "zone")
             candidates = self.deep_q._expert_explore_ids(expert)
-        label, rho, n_sim = self.rules.best_action(obs, candidates)
-        info = {"kind": kind, "candidates": len(candidates), "simulations": n_sim,
+        tp = self._training_param
+        future = future_injections(env, obs, tp.teacher_horizon) if len(candidates) else None
+        label, rho, n_sim, n_steps = self.rules.best_action(obs, candidates, future, tp.teacher_top)
+        info = {"kind": kind, "candidates": len(candidates), "simulations": n_sim, "lookahead_steps": n_steps,
                 "rho": None if label < 0 else round(float(rho), 4),
                 "time": time.perf_counter() - start, "expert_time": 0. if expert is None else float(expert["time"])}
         return label, (kind if label >= 0 else None), info

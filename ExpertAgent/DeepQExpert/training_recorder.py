@@ -84,7 +84,7 @@ class TrainingRecorder:
                       "q_max_mean", "td_loss", "margin_loss", "n_labelled", "n_label_revert", "n_exploit_labelled",
                       "n_rule_agree", "n_reconnect", "n_unlabelled", "n_explore_unlabelled",
                       "n_teacher_labelled", "n_exploit_teacher", "n_teacher_agree", "teacher_queries",
-                      "teacher_simulations", "teacher_time"]
+                      "teacher_simulations", "teacher_time", "teacher_lookahead_steps"]
     EVAL_COLUMNS = ["step", "chronic", "survived", "max_steps", "reward", "wall_time"]
 
     def __init__(self,
@@ -260,6 +260,7 @@ class TrainingRecorder:
             if teacher is not None:
                 self._win["teacher_queries"] += 1
                 self._win["teacher_simulations"] += int(teacher["simulations"])
+                self._win["teacher_lookahead_steps"] += int(teacher.get("lookahead_steps", 0))
                 self._win["teacher_time"] += float(teacher["time"])
                 if label >= 0:
                     self._win["n_teacher_labelled"] += 1

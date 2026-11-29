@@ -100,6 +100,9 @@ def parse_args(argv=None):
     learning.add_argument("--bootstrap_truncation", action="store_true",
                           help="an episode stopped by the curriculum or the end of the scenario is not stored as a "
                                "game over (default: stored as a game over with the maximum reward, as l2rpn_baselines)")
+    learning.add_argument("--n_step", type=int, default=1,
+                          help="n-step returns: the target sums the next n rewards before the value of the state "
+                               "reached n steps later (default 1: one-step target)")
 
     rules = parser.add_argument_group("fixed rules (same for all variants, see ExpertAgent/DeepQExpert/rules.py)")
     rules.add_argument("--reconnect", action="store_true",
@@ -118,6 +121,13 @@ def parse_args(argv=None):
                        help="in the states where the rules give no label, the label is the best action (simulated) "
                             "among those of the expert (expert variant), of its zone (zone variant) or all the actions "
                             "(oracle variant); none for the baseline. Needs --rule_weight > 0")
+    rules.add_argument("--teacher_horizon", type=int, default=0,
+                       help="with --teach_unlabelled: judge the candidates over this number of steps (the candidate "
+                            "then do nothing, with the real next injections of the scenario) instead of the next step "
+                            "only (default 0)")
+    rules.add_argument("--teacher_top", type=int, default=5,
+                       help="with --teacher_horizon: number of candidates (lowest simulated max rho at the next step) "
+                            "judged over the horizon")
     rules.add_argument("--epsilon_unlabelled", type=float, default=None,
                        help="exploration that depends on the state: in the states where the rules give no label, "
                             "the agent explores with probability max(epsilon, this value), elsewhere with epsilon; "
@@ -234,6 +244,10 @@ def main(argv=None):
         raise SystemExit("error: the oracle variant needs --teach_unlabelled (else it is the baseline)")
     if args.teach_unlabelled and args.rule_weight <= 0:
         raise SystemExit("error: --teach_unlabelled needs --rule_weight > 0")
+    if args.teacher_horizon > 0 and not args.teach_unlabelled:
+        raise SystemExit("error: --teacher_horizon needs --teach_unlabelled")
+    if args.n_step < 1:
+        raise SystemExit("error: --n_step should be at least 1")
     tp = TrainingParamCustom()
     # same training parameters as ExpertAgent/DeepQExpert/train.py
     tp.lr = 1e-4
@@ -265,6 +279,9 @@ def main(argv=None):
     tp.huber_delta = args.huber_delta
     tp.max_global_norm_grad = args.max_grad_norm
     tp.bootstrap_truncation = int(args.bootstrap_truncation)
+    tp.n_step = int(args.n_step)
+    tp.teacher_horizon = int(args.teacher_horizon)
+    tp.teacher_top = int(args.teacher_top)
     tp.reconnect = int(args.reconnect)
     tp.rule_weight = args.rule_weight
     tp.rule_margin = args.rule_margin
