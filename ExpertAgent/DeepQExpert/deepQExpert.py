@@ -1,4 +1,5 @@
 import os
+import time
 import warnings
 import logging
 import numpy as np
@@ -197,6 +198,9 @@ class DeepQExpert(DeepQAgentCustom):
         tp_custom = self._training_param if isinstance(self._training_param, TrainingParamCustom) else None
         use_reconnect = tp_custom is not None and bool(tp_custom.reconnect)
         targeted = tp_custom is not None and tp_custom.targeted_exploration()
+        unlabelled_teacher = tp_custom.unlabelled_teacher if tp_custom is not None else "none"
+        if unlabelled_teacher != "none" and tp_custom.rule_weight <= 0:
+            raise ValueError("unlabelled_teacher needs rule_weight > 0 (the labels are used by the rule loss)")
         # the label of the rules is needed by the teacher and by the exploration that depends on the state
         use_teacher = tp_custom is not None and (tp_custom.rule_weight > 0 or targeted)
         bootstrap_truncation = tp_custom is not None and bool(tp_custom.bootstrap_truncation)
@@ -319,12 +323,19 @@ class DeepQExpert(DeepQAgentCustom):
                 label, label_kind = NO_LABEL, None
                 if self.rules is not None and self.__nb_env == 1 and use_teacher:
                     label, label_kind = self.rules.teacher(obs)
+                rule_label = label
+                teacher_info = None
+                if label == NO_LABEL and unlabelled_teacher != "none" and self.rules is not None \
+                        and self.__nb_env == 1:
+                    label, label_kind, teacher_info = self._teach_unlabelled(env, obs, unlabelled_teacher)
                 epsilon = self.epsilon
-                if targeted and self.__nb_env == 1 and label == NO_LABEL:
+                if targeted and self.__nb_env == 1 and rule_label == NO_LABEL:
                     epsilon = max(self.epsilon, self._training_param.epsilon_unlabelled)
 
                 # then we need to predict the next moves. Agents have been adapted to predict a batch of data
                 pm_i, pq_v, act = self._next_move(initial_state, epsilon, env, obs, self.epsilon2)
+                if self.deep_q is not None:
+                    self.deep_q.set_pending_expert(None, None)
                 if recorder is not None:
                     recorder.set_epsilons(self.epsilon, self.epsilon2)
                     recorder.before_step(self, training_step, obs, self.deep_q.last_decision,
@@ -344,7 +355,8 @@ class DeepQExpert(DeepQAgentCustom):
                         act, reconnected = self.rules.with_reconnection(obs, act)
                     self._current_label = label
                     self.last_rules = {"label": int(label), "label_kind": label_kind, "reconnected": reconnected,
-                                       "teacher": use_teacher, "epsilon": float(epsilon)}
+                                       "teacher": use_teacher, "epsilon": float(epsilon),
+                                       "rule_label": int(rule_label), "unlabelled_teacher": teacher_info}
 
                 temp_observation_obj, temp_reward, temp_done, info = env.step(act)
                 # the curriculum of the training stops the episode after this step (see _update_loop)
@@ -399,6 +411,25 @@ class DeepQExpert(DeepQAgentCustom):
         if recorder is not None:
             recorder.maybe_eval(self, training_step)
             recorder.close(training_step)
+
+    def _teach_unlabelled(self, env, obs, kind):
+        """Label of a state where the rules give none (see ``unlabelled_teacher`` in :class:`TrainingParamCustom`):
+        the candidate of lowest simulated maximum rho if it does better than do nothing. Returns (label, kind,
+        info). The expert knowledge is kept for the exploration of the same step."""
+        start = time.perf_counter()
+        expert = None
+        if kind == "oracle":
+            candidates = range(len(self.rules.all_actions))
+        else:
+            expert = self.deep_q.get_expert_knowledge(env, obs)
+            self.deep_q.set_pending_expert(obs, expert)
+            # the actions of the expert, or of its zone for the zone variant (expert_exploration = "zone")
+            candidates = self.deep_q._expert_explore_ids(expert)
+        label, rho, n_sim = self.rules.best_action(obs, candidates)
+        info = {"kind": kind, "candidates": len(candidates), "simulations": n_sim,
+                "rho": None if label < 0 else round(float(rho), 4),
+                "time": time.perf_counter() - start, "expert_time": 0. if expert is None else float(expert["time"])}
+        return label, (kind if label >= 0 else None), info
 
     def _next_move(self, curr_state, epsilon, env, obs, epsilon2=None):
         if self.deep_q is not None:

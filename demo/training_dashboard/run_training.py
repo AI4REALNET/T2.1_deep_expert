@@ -7,7 +7,10 @@ One call trains one agent (one variant, one seed):
   (ExpertOp4Grid) with probability ``epsilon2``;
 - ``--variant zone``: the same, but the agent takes a random action among all its actions that change a substation
   of the zone studied by the expert;
-- ``--variant baseline``: the same agent with ``epsilon2 = 0``, it explores at random in the whole action space.
+- ``--variant baseline``: the same agent with ``epsilon2 = 0``, it explores at random in the whole action space;
+- ``--variant oracle``: explores as the baseline; with ``--teach_unlabelled``, it is taught by the best of all its
+  actions (simulated) in the states the rules do not solve, where the expert and zone variants are taught by the best
+  action of the expert or of its zone (the baseline has no label there).
 
 Everything else (network, training parameters, scenarios, seed) is the same for all variants. Example::
 
@@ -35,7 +38,12 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 DEFAULT_ENV = "l2rpn_case14_sandbox"
 # the training scenarios of ExpertAgent/DeepQExpert/train.py
 TRAIN_FILTER = {"l2rpn_case14_sandbox": r".*((03)|(72)|(57))$", "ai4realnet_small": r".*(_1)$"}
-VARIANTS = ("expert", "zone", "baseline")
+VARIANTS = ("expert", "zone", "baseline", "oracle")
+# the default evaluation scenarios: the first 10 scenarios of the environment (with the default training filter of
+# l2rpn_case14_sandbox, only 0003 is also a training scenario)
+N_EVAL_DEFAULT = 10
+# teacher of the states without label of the rules, per variant (with --teach_unlabelled)
+UNLABELLED_TEACHER = {"expert": "expert", "zone": "zone", "oracle": "oracle", "baseline": "none"}
 
 
 def parse_args(argv=None):
@@ -46,6 +54,9 @@ def parse_args(argv=None):
     parser.add_argument("--study", default="demo", help="prefix of the run names, to group the runs of a comparison")
     parser.add_argument("--run_name", default=None, help="default: <study>_<variant>_s<seed>")
     parser.add_argument("--env_name", default=DEFAULT_ENV)
+    parser.add_argument("--train_filter", default=None,
+                        help="regular expression on the names of the training scenarios, default: the one of "
+                             "ExpertAgent/DeepQExpert/train.py (31 scenarios of l2rpn_case14_sandbox)")
     parser.add_argument("--data_dir", default=None,
                         help="folder of the grid2op environments, default: the grid2op one (~/data_grid2op)")
     parser.add_argument("--iterations", type=int, default=1_000_000,
@@ -103,6 +114,10 @@ def parse_args(argv=None):
                        help="a substation is put back in its reference topology if the max rho stays below this value")
     rules.add_argument("--rule_rho_danger", type=float, default=0.95,
                        help="the rules give a label only if their action keeps the max rho below this value")
+    rules.add_argument("--teach_unlabelled", action="store_true",
+                       help="in the states where the rules give no label, the label is the best action (simulated) "
+                            "among those of the expert (expert variant), of its zone (zone variant) or all the actions "
+                            "(oracle variant); none for the baseline. Needs --rule_weight > 0")
     rules.add_argument("--epsilon_unlabelled", type=float, default=None,
                        help="exploration that depends on the state: in the states where the rules give no label, "
                             "the agent explores with probability max(epsilon, this value), elsewhere with epsilon; "
@@ -120,7 +135,8 @@ def parse_args(argv=None):
     recording.add_argument("--eval_every", type=int, default=20_000, help="0 to disable the greedy evaluations")
     recording.add_argument("--eval_max_steps", type=int, default=2016, help="steps per evaluation scenario (1 week)")
     recording.add_argument("--eval_chronics", default=None,
-                           help="comma separated scenarios, default: the first 10 training scenarios")
+                           help="comma separated scenarios, default: the first 10 scenarios of the environment "
+                                "(0000 to 0009 for l2rpn_case14_sandbox)")
     recording.add_argument("--save_model_each", type=int, default=100_000)
 
     parser.add_argument("--threads", type=int, default=None,
@@ -163,18 +179,22 @@ def make_envs(args):
     env = grid2op.make(env_path, param=param, reward_class=reward_class, backend=backend_cls(),
                        chronics_class=MultifolderWithCache)
     env.chronics_handler._set_max_iter(7 * 288)
-    pattern = TRAIN_FILTER.get(args.env_name)
+    pattern = args.train_filter or TRAIN_FILTER.get(args.env_name)
     if pattern is not None:
-        env.chronics_handler.real_data.set_filter(lambda x: re.match(pattern, x) is not None)
+        env.chronics_handler.real_data.set_filter(
+            lambda x: re.match(pattern, os.path.basename(os.path.normpath(x))) is not None)
     env.chronics_handler.real_data.reset()
     env.seed(args.seed)
 
     eval_env = grid2op.make(env_path, param=param, reward_class=reward_class, backend=backend_cls())
-    train_chronics = sorted(os.path.basename(p) for p in env.chronics_handler.real_data.subpaths)
+    all_chronics = sorted(os.path.basename(os.path.normpath(p)) for p in env.chronics_handler.real_data.subpaths)
+    train_chronics = [c for c in all_chronics if pattern is None or re.match(pattern, c) is not None]
+    if not train_chronics:
+        raise SystemExit(f"error: no training scenario matches {pattern!r}")
     if args.eval_chronics:
         eval_chronics = [c.strip() for c in args.eval_chronics.split(",") if c.strip()]
     else:
-        eval_chronics = train_chronics[:10]
+        eval_chronics = all_chronics[:N_EVAL_DEFAULT]
     return env, eval_env, env_path, train_chronics, eval_chronics
 
 
@@ -210,6 +230,10 @@ def main(argv=None):
     env, eval_env, env_path, train_chronics, eval_chronics = make_envs(args)
 
     expert = args.variant in ("expert", "zone")
+    if args.variant == "oracle" and not args.teach_unlabelled:
+        raise SystemExit("error: the oracle variant needs --teach_unlabelled (else it is the baseline)")
+    if args.teach_unlabelled and args.rule_weight <= 0:
+        raise SystemExit("error: --teach_unlabelled needs --rule_weight > 0")
     tp = TrainingParamCustom()
     # same training parameters as ExpertAgent/DeepQExpert/train.py
     tp.lr = 1e-4
@@ -247,6 +271,7 @@ def main(argv=None):
     tp.rule_rho_safe = args.rule_rho_safe
     tp.rule_rho_danger = args.rule_rho_danger
     tp.epsilon_unlabelled = -1. if args.epsilon_unlabelled is None else args.epsilon_unlabelled
+    tp.unlabelled_teacher = UNLABELLED_TEACHER[args.variant] if args.teach_unlabelled else "none"
     sizes = [int(x) for x in args.sizes.split(",") if x.strip()]
 
     li_attr_obs_X = [a.strip() for a in args.obs_attrs.split(",") if a.strip()]
@@ -272,7 +297,9 @@ def main(argv=None):
         "finished": None, "duration_s": None,
         "training_param": tp.to_dict(), "nn_architecture": {k: v for k, v in kwargs_archi.items()},
         "action_size": int(kwargs_archi["action_size"]), "reward": args.reward,
+        "train_filter": args.train_filter or TRAIN_FILTER.get(args.env_name),
         "train_chronics": train_chronics, "eval_chronics": eval_chronics, "eval_max_steps": args.eval_max_steps,
+        "eval_chronics_unseen": [c for c in eval_chronics if c not in set(train_chronics)],
         "recording": {"window": args.window, "snapshot_every": args.snapshot_every,
                       "snapshot_rho": args.snapshot_rho or args.expert_rho_threshold,
                       "shadow_expert": not args.no_shadow, "eval_every": args.eval_every},

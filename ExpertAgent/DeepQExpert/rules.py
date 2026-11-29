@@ -12,7 +12,9 @@
 
   The label is given only when the rules solve the situation: the simulation of the rule action ends without game
   over and with the most loaded line below ``rho_danger``. Else (the grid is stressed and the rules do not relieve
-  it), there is no label and the network learns from the reward only.
+  it), there is no label and the network learns from the reward only, unless a teacher of these states is used:
+- :meth:`GridRules.best_action`: in the states without label of the rules, the candidate (actions of the expert,
+  of its zone, or all the actions) of lowest simulated maximum rho, if it does better than do nothing.
 
 All the simulations are made from the current observation (``obs.simulate``) and do not change the random draws of
 numpy.
@@ -138,6 +140,22 @@ class GridRules:
         if ok and rho < self.rho_danger:
             return self.do_nothing_id, "do_nothing"
         return NO_LABEL, None
+
+    @_keep_rng
+    def best_action(self, obs, candidate_ids) -> Tuple[int, float, int]:
+        """(id, simulated max rho, number of simulations) of the candidate of lowest simulated maximum rho, if it
+        is lower than the one of do nothing; (NO_LABEL, inf, n) otherwise. Used as label in the states where the
+        rules give none (see ``unlabelled_teacher`` in :class:`TrainingParamCustom`)."""
+        ok, dn_rho, _ = self._simulate(obs, self._do_nothing)
+        best, best_rho, n_sim = NO_LABEL, (dn_rho if ok else np.inf), 1
+        for action_id in candidate_ids:
+            if action_id == self.do_nothing_id:
+                continue
+            ok, rho, _ = self._simulate(obs, self.all_actions[action_id])
+            n_sim += 1
+            if ok and rho < best_rho:
+                best, best_rho = int(action_id), rho
+        return best, (best_rho if best != NO_LABEL else np.inf), n_sim
 
     def policy(self, obs):
         """The rules alone (for the evaluation): reconnection, else back to the reference topology, else do

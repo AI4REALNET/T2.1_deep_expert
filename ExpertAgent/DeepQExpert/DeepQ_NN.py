@@ -60,6 +60,8 @@ class DeepQ_NN(BaseDeepQ):
         self._target_update = None
         self._train_step = None
         self.last_train_stats = None
+        # expert knowledge already computed for the current observation (by the teacher), reused by the exploration
+        self._pending_expert = None
         self.last_decision = {"source": "exploit", "expert": None}
         # for ExpertOp4Grid
         self.config_parser = configparser.ConfigParser()
@@ -230,8 +232,10 @@ class DeepQ_NN(BaseDeepQ):
                 rand_val = np.random.random()
                 expert = None
                 if rand_val < epsilon2 and self.is_stressed(obs):
-                    # Explore the expert agent actions
-                    expert = self.get_expert_knowledge(env, obs)
+                    # Explore the expert agent actions (the teacher may have queried the expert for this observation)
+                    expert = self.take_pending_expert(obs)
+                    if expert is None:
+                        expert = self.get_expert_knowledge(env, obs)
                 if expert is not None:
                     expert["explore_ids"] = self._expert_explore_ids(expert)
                 if expert is not None and expert["explore_ids"]:
@@ -247,6 +251,20 @@ class DeepQ_NN(BaseDeepQ):
         self.last_decision["q_max"] = q_max
         self.last_decision["q_chosen"] = float(q_actions[0, opt_policy[0]])
         return opt_policy, q_actions[0, opt_policy]
+
+    def set_pending_expert(self, obs, expert):
+        """Keep the expert knowledge computed for ``obs`` (None to forget it), so that it is not computed again"""
+        self._pending_expert = None if expert is None else (obs, expert)
+
+    def take_pending_expert(self, obs):
+        """The expert knowledge kept for ``obs`` (a copy, with a time of 0: it was counted where it was computed),
+        None if there is none"""
+        if self._pending_expert is not None and self._pending_expert[0] is obs:
+            expert = dict(self._pending_expert[1])
+            expert["time"] = 0.
+            expert["reused"] = True
+            return expert
+        return None
 
     def _expert_explore_ids(self, expert):
         """The actions among which the agent explores when it follows the expert"""

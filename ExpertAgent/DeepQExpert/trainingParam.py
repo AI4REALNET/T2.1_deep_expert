@@ -51,9 +51,15 @@ class TrainingParamCustom(TrainingParam):
       label (they do not solve the situation), the agent explores with probability
       ``max(epsilon, epsilon_unlabelled)`` (with the expert with probability ``epsilon2``, as usual). In the other states, ``epsilon`` is used: the
       teacher already says what to do there. Disabled if < 0.
+    - ``unlabelled_teacher``: who gives the label in the states where the rules give none: ``"none"`` (the network
+      learns from the reward only), ``"expert"`` (the action proposed by the expert of lowest simulated maximum rho),
+      ``"zone"`` (the same among the actions of the zone of the expert, see ``expert_zone_size``) or ``"oracle"``
+      (the same among all the actions of the agent). The label is given only if this action does better than do
+      nothing in simulation. It needs ``rule_weight`` > 0 (same loss as the labels of the rules).
     """
     _tol_float_equal = float(1e-8)
     EXPERT_EXPLORATIONS = ("actions", "zone")
+    UNLABELLED_TEACHERS = ("none", "expert", "zone", "oracle")
 
     _int_attr = ["buffer_size", "minibatch_size", "step_for_final_epsilon",
                  "min_observation", "last_step", "num_frames", "update_freq",
@@ -121,6 +127,7 @@ class TrainingParamCustom(TrainingParam):
                  rule_rho_safe=0.8,
                  rule_rho_danger=0.95,
                  epsilon_unlabelled=-1.,
+                 unlabelled_teacher="none",
                  ):
         super().__init__(buffer_size,minibatch_size,step_for_final_epsilon, min_observation, final_epsilon, initial_epsilon, lr, lr_decay_steps, lr_decay_rate, \
                          num_frames, discount_factor, tau, update_freq, min_iter, max_iter, update_nb_iter, step_increase_nb_iter, update_tensorboard_freq, \
@@ -141,7 +148,18 @@ class TrainingParamCustom(TrainingParam):
         self.rule_rho_safe = float(rule_rho_safe)
         self.rule_rho_danger = float(rule_rho_danger)
         self.epsilon_unlabelled = float(epsilon_unlabelled)
+        self.unlabelled_teacher = unlabelled_teacher
         self._compute_exp_facto2()
+
+    @property
+    def unlabelled_teacher(self):
+        return self._unlabelled_teacher
+
+    @unlabelled_teacher.setter
+    def unlabelled_teacher(self, value):
+        if value not in self.UNLABELLED_TEACHERS:
+            raise ValueError(f"unlabelled_teacher should be one of {self.UNLABELLED_TEACHERS}, not {value!r}")
+        self._unlabelled_teacher = value
 
     def custom_training_step(self):
         """Whether the network is trained with :func:`DeepQ_NN.train` of this package (Huber loss, gradient
@@ -168,6 +186,7 @@ class TrainingParamCustom(TrainingParam):
     def to_dict(self):
         res = super().to_dict()
         res["expert_exploration"] = self.expert_exploration
+        res["unlabelled_teacher"] = self.unlabelled_teacher
         return res
 
     @property
@@ -230,6 +249,8 @@ class TrainingParamCustom(TrainingParam):
                 setattr(res, attr_nm, None if tmp[attr_nm] is None else float(tmp[attr_nm]))
         if tmp.get("expert_exploration") is not None:
             res.expert_exploration = tmp["expert_exploration"]
+        if tmp.get("unlabelled_teacher") is not None:
+            res.unlabelled_teacher = tmp["unlabelled_teacher"]
         res.update_nb_iter = res._update_nb_iter
         res.initial_epsilon = res._initial_epsilon
         res._compute_exp_facto()

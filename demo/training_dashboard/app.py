@@ -16,13 +16,13 @@ import plotly.graph_objects as go
 from dash import Dash, dcc, html, Input, Output, State, Patch, ctx, no_update
 import dash_bootstrap_components as dbc
 
-# colours: categorical slots 1-3 of the reference palette (validated together) for the variants, status palette for
-# the line loads, neutral inks for the expert zone and the action on the grid
-VARIANT_COLOR = {"expert": "#257de0", "baseline": "#f47230", "zone": "#00b894"}
+# colours: categorical slots 1-4 of the reference palette, in their fixed order (validated together), for the
+# variants, status palette for the line loads, neutral inks for the expert zone and the action on the grid
+VARIANT_COLOR = {"expert": "#257de0", "baseline": "#f47230", "zone": "#00b894", "oracle": "#f2a600"}
 VARIANT_FILL = {"expert": "rgba(37,125,224,0.15)", "baseline": "rgba(244,114,48,0.15)",
-                "zone": "rgba(0,184,148,0.15)"}
+                "zone": "rgba(0,184,148,0.15)", "oracle": "rgba(242,166,0,0.15)"}
 VARIANT_LABEL = {"expert": "Explores expert actions", "zone": "Explores in the expert zone",
-                 "baseline": "Explores at random"}
+                 "baseline": "Explores at random", "oracle": "Oracle: taught by all the actions"}
 ZONE_COLOR = "#666666"
 ACTION_COLOR = "#191919"
 TEXT, TEXT2, GRIDLINE, SURFACE = "#191919", "#666666", "#e6e6e6", "#ffffff"
@@ -31,7 +31,9 @@ SOURCE_LABEL = {"exploit": "exploited (highest Q-value)",
                 "explore_random": "explored: random action",
                 "explore_expert": "explored: action proposed by the expert",
                 "explore_zone": "explored: random action in the expert zone"}
-VARIANTS = ("expert", "zone", "baseline")
+VARIANTS = ("expert", "zone", "baseline", "oracle")
+TEACHER_LABEL = {"expert": "best expert action", "zone": "best action of the expert zone",
+                 "oracle": "best of all the actions"}
 
 
 # ---------------------------------------------------------------------------------------------- data
@@ -200,7 +202,8 @@ def exploration_figure(runs, study):
               ("expert", "n_explore_random", "Expert actions: random", "dot"),
               ("zone", "n_explore_expert", "Expert zone: in the zone", "solid"),
               ("zone", "n_explore_random", "Expert zone: random", "dot"),
-              ("baseline", "n_explore_random", "At random: random", "dot")]
+              ("baseline", "n_explore_random", "At random: random", "dot"),
+              ("oracle", "n_explore_random", "Oracle: random", "dot")]
     for variant, column, label, dash in series:
         frames = [read_csv(r, "windows.csv") for r in runs_of(runs, study, variant)]
         frames = [f for f in frames if not f.empty]
@@ -242,6 +245,27 @@ def window_figure(runs, study, value, message, y_title, y_range=None):
     fig.update_xaxes(title="Training step")
     fig.update_yaxes(title=y_title, rangemode="tozero", range=y_range)
     return base_layout(fig)
+
+
+def teacher_figure(runs, study):
+    """Share of the greedy decisions that take the action of the teacher, in the states the rules do not solve"""
+    def agreement(windows):
+        if "n_teacher_agree" not in windows or not windows["n_exploit_teacher"].fillna(0).any():
+            return None
+        share = windows["n_teacher_agree"] / windows["n_exploit_teacher"].where(windows["n_exploit_teacher"] > 0)
+        return (share * 100).set_axis(windows["step"])
+    return window_figure(runs, study, agreement, "No teacher in the states the rules do not solve for this study",
+                         "Greedy decisions taking<br>the teacher action (%)", y_range=[0, 105])
+
+
+def unlabelled_figure(runs, study):
+    """Explorations in the states the rules do not solve"""
+    def explorations(windows):
+        if "n_explore_unlabelled" not in windows or not windows["n_unlabelled"].fillna(0).any():
+            return None
+        return windows["n_explore_unlabelled"].set_axis(windows["step"])
+    return window_figure(runs, study, explorations, "Not recorded for this study",
+                         "Explorations per window<br>in the states without rule label")
 
 
 def rules_figure(runs, study):
@@ -416,8 +440,10 @@ def rules_text(snap):
     if label is None or label < 0:
         text = "no label (the rules do not solve this state)"
     else:
-        text = ("back to the reference topology" if kind == "revert" else "do nothing") + \
-               (", taken" if snap.get("action_id") == label else ", not taken")
+        what = {"revert": "back to the reference topology", "do_nothing": "do nothing"}.get(kind)
+        if what is None:
+            what = f"the rules do not solve this state; teacher: {TEACHER_LABEL.get(kind, kind)} (action {label})"
+        text = what + (", taken" if snap.get("action_id") == label else ", not taken")
     if snap.get("reconnected"):
         text += "; a line was reconnected"
     return text
@@ -464,7 +490,10 @@ def make_app(root):
                 "with probability ε₂, ", html.B("the expert-actions agent"), " takes an action proposed by ExpertOp4Grid "
                 "and ", html.B("the expert-zone agent"), " a random action among those that change one of the "
                 "substations ranked first by the expert; ", html.B("the random agent"),
-                " always takes a random action. ", html.Span(id="study-info")], className="text-muted"),
+                " always takes a random action. In the studies with a teacher of the states the rules do not solve, "
+                "the expert agents are taught the best action of the expert (or of its zone), ",
+                html.B("the oracle"), " the best of all its actions, and the random agent nothing. ",
+                html.Span(id="study-info")], className="text-muted"),
         filters,
         dbc.Row(id="tiles", className="g-3 mb-2"),
         html.H5("Convergence", className="mt-2"),
@@ -489,6 +518,16 @@ def make_app(root):
                      html.P("Values above the maximum return (100 with the margin reward) mean the training "
                             "diverged.", className="small text-muted mb-0"),
                      dcc.Graph(id="qvalues", config={"displayModeBar": False})], md=6),
+        ]),
+        dbc.Row([
+            dbc.Col([html.H6("Where the rules stop: does the network take the teacher's action?"),
+                     html.P("In the states the rules do not solve, share of the greedy decisions that take the action "
+                            "of the teacher (expert, zone or all the actions).", className="small text-muted mb-0"),
+                     dcc.Graph(id="teacher", config={"displayModeBar": False})], md=6),
+            dbc.Col([html.H6("Where the rules stop: how much the agents explore"),
+                     html.P("Explorations (random or guided) in the states without rule label, per window of steps.",
+                            className="small text-muted mb-0"),
+                     dcc.Graph(id="unlabelled", config={"displayModeBar": False})], md=6),
         ]),
         html.H5("Replay", className="mt-3"),
         dbc.Row([
@@ -532,17 +571,21 @@ def make_app(root):
 
     @app.callback(Output("convergence", "figure"), Output("exploration", "figure"), Output("zone", "figure"),
                   Output("rules", "figure"), Output("qvalues", "figure"),
+                  Output("teacher", "figure"), Output("unlabelled", "figure"),
                   Output("tiles", "children"), Input("study", "value"), Input("x-axis", "value"),
                   Input("refresh", "n_intervals"))
     def update_charts(study, x_axis, _):
         runs, _ = studies()
         return (convergence_figure(runs, study, x_axis), exploration_figure(runs, study), zone_figure(runs, study),
-                rules_figure(runs, study), q_figure(runs, study), tiles(runs, study))
+                rules_figure(runs, study), q_figure(runs, study), teacher_figure(runs, study),
+                unlabelled_figure(runs, study), tiles(runs, study))
 
     def tiles(runs, study):
         cols = []
         for variant in VARIANTS:
             selected = runs_of(runs, study, variant)
+            if not selected:
+                continue
             finals, experts, hours = [], [], []
             for run in selected:
                 curve = eval_curve(run)

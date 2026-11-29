@@ -82,7 +82,9 @@ class TrainingRecorder:
                       "expert_queries_with_actions", "expert_overload", "expert_preventive", "expert_errors",
                       "expert_time", "shadow_queries", "shadow_time", "episodes_ended", "cap",
                       "q_max_mean", "td_loss", "margin_loss", "n_labelled", "n_label_revert", "n_exploit_labelled",
-                      "n_rule_agree", "n_reconnect", "n_unlabelled", "n_explore_unlabelled"]
+                      "n_rule_agree", "n_reconnect", "n_unlabelled", "n_explore_unlabelled",
+                      "n_teacher_labelled", "n_exploit_teacher", "n_teacher_agree", "teacher_queries",
+                      "teacher_simulations", "teacher_time"]
     EVAL_COLUMNS = ["step", "chronic", "survived", "max_steps", "reward", "wall_time"]
 
     def __init__(self,
@@ -152,7 +154,8 @@ class TrainingRecorder:
 
     def _reset_window(self):
         self._win = {k: 0 for k in self.WINDOW_COLUMNS}
-        self._win.update(loss=[], max_rho=[], expert_time=0., shadow_time=0., q_max=[], td_loss=[], margin_loss=[])
+        self._win.update(loss=[], max_rho=[], expert_time=0., shadow_time=0., q_max=[], td_loss=[], margin_loss=[],
+                         teacher_time=0.)
 
     # ------------------------------------------------------------------ training hooks
     def start(self, agent):
@@ -248,10 +251,23 @@ class TrainingRecorder:
         rules = getattr(agent, "last_rules", None) if getattr(agent, "rules", None) is not None else None
         if rules:
             label = rules.get("label", -1)
-            if rules.get("teacher") and label < 0:
+            # label of the rules (the label of the teacher of the unlabelled states is counted apart)
+            rule_label = rules.get("rule_label", label)
+            if rules.get("teacher") and rule_label < 0:
                 self._win["n_unlabelled"] += 1
                 self._win["n_explore_unlabelled"] += int(self._last_source != "exploit")
-            if label >= 0:
+            teacher = rules.get("unlabelled_teacher")
+            if teacher is not None:
+                self._win["teacher_queries"] += 1
+                self._win["teacher_simulations"] += int(teacher["simulations"])
+                self._win["teacher_time"] += float(teacher["time"])
+                if label >= 0:
+                    self._win["n_teacher_labelled"] += 1
+                    if self._last_source == "exploit":
+                        self._win["n_exploit_teacher"] += 1
+                        self._win["n_teacher_agree"] += int(int(action_id) == label)
+            if rule_label >= 0:
+                label = rule_label
                 self._win["n_labelled"] += 1
                 self._win["n_label_revert"] += int(rules.get("label_kind") == "revert")
                 if self._last_source == "exploit":
@@ -308,12 +324,15 @@ class TrainingRecorder:
                    q_max_mean=round(float(np.mean(win["q_max"])), 4) if win["q_max"] else None,
                    td_loss=round(float(np.mean(win["td_loss"])), 6) if win["td_loss"] else None,
                    margin_loss=round(float(np.mean(win["margin_loss"])), 6) if win["margin_loss"] else None,
-                   expert_time=round(win["expert_time"], 3), shadow_time=round(win["shadow_time"], 3))
+                   expert_time=round(win["expert_time"], 3), shadow_time=round(win["shadow_time"], 3),
+                   teacher_time=round(win["teacher_time"], 3))
         self._windows.write(row)
         if self.verbose:
+            teacher = (f" | teacher {row['teacher_queries']:>4d} ({row['teacher_time']:.0f}s)"
+                       if row["teacher_queries"] else "")
             print(f"step {row['step']:>8d} | {row['wall_time']:>8.0f}s | eps {row['epsilon']:.4f} eps2 {row['epsilon2']:.3f}"
                   f" | explore random {row['n_explore_random']:>4d} expert {row['n_explore_expert']:>4d}"
-                  f" | expert queries {row['expert_queries']:>4d} ({row['expert_time']:.0f}s)"
+                  f" | expert queries {row['expert_queries']:>4d} ({row['expert_time']:.0f}s){teacher}"
                   f" | episodes {row['episodes_ended']:>4d} cap {row['cap']}", flush=True)
         self._reset_window()
 

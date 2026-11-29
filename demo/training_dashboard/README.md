@@ -7,6 +7,7 @@ This demo compares trainings of the DeepQExpert agent on `l2rpn_case14_sandbox` 
 | `expert` | with probability $\varepsilon_2$, one of the actions proposed by the expert ([ExpertOp4Grid](https://github.com/Mleyliabadi/ExpertOp4Grid)), else a random action | ~10 actions |
 | `zone` | with probability $\varepsilon_2$, a random action among those that change one of the 2 substations ranked first by the expert, else a random action | ~57 actions |
 | `baseline` | a random action of the whole action space ($\varepsilon_2 = 0$: the expert is never queried) | 179 actions |
+| `oracle` | as `baseline`; with `--teach_unlabelled`, taught by the best of all its actions where the rules stop (see [below](#fixed-rules-and-the-rules-as-teacher)) | 179 actions |
 
 Everything else is identical: network, training parameters, scenarios and seeds. With the same seed the random draws
 are the same in all variants, so two runs only differ from the first time the expert acts.
@@ -97,6 +98,8 @@ Each call trains one agent and writes it in `local_data/l2rpn_case14_sandbox/Dee
 | `--rule_rho_safe` | 0.8 | a substation is put back in its reference topology if the max $\rho$ stays below this value |
 | `--rule_rho_danger` | 0.95 | the rules give a label only if their action keeps the max $\rho$ below this value |
 | `--epsilon_unlabelled` | none | exploration that depends on the state: in the states without label, explore with probability $\max(\varepsilon, \text{this value})$ |
+| `--teach_unlabelled` | off | in the states without rule label, the label is the best simulated action of the expert (`expert`), of its zone (`zone`) or of all the actions (`oracle`); none for `baseline` |
+| `--train_filter` | `.*((03)\|(72)\|(57))$` | regular expression on the names of the training scenarios (31 by default) |
 | `--eval_every` | 20000 | steps between two evaluations of the greedy policy |
 | `--snapshot_every` | 250 | steps between two sampled decisions (see below) |
 
@@ -152,6 +155,33 @@ probability $\max(\varepsilon, 0.3)$ in the states without label, and with $\var
 teacher already says what to do. $\varepsilon_2$ applies to these explorations: the expert and zone variants are then
 compared where the rules stop. `windows.csv` counts these states (`n_unlabelled`) and the explorations made there
 (`n_explore_unlabelled`).
+
+**Teacher of the states the rules do not solve** (`--teach_unlabelled`). With the targeted exploration (study
+`targeted`, 5 seeds), the agents explore there about 10 times more, but all the variants still end near "do nothing"
+(1044 to 1122 steps on average). Yet these states can be solved with a few actions: on the 10 evaluation scenarios,
+the rules plus, in each state without label, the best simulated action survive much longer:
+
+| Reference policy (simulated, one step ahead) | Steps survived (mean) | Scenarios survived to the end |
+|---|---|---|
+| do nothing = rules alone | 1026 | 2 / 10 |
+| rules + best action of the expert | 1762 | 7 / 10 |
+| rules + best of the 179 actions | 2016 | 10 / 10 (3 to 18 interventions per scenario) |
+
+The network does not find these few actions by exploring (1 to 2% of the states, one good action among 179). With
+`--teach_unlabelled`, they get a label too, with the same margin loss as the rules: the action of lowest simulated
+maximum $\rho$ among the actions of the expert (`expert` variant), of the actions of its zone (`zone`) or of all
+the actions (`oracle`), if it does better than do nothing. The `baseline` keeps no label there. The expert and zone
+variants then use the expert twice: to explore and to teach (one query per state, reused). On case14 the expert is
+not cheaper than simulating the 179 actions (about 0.25 s per query); on larger grids, simulating every action is no
+longer possible, while the expert keeps proposing a few candidates. `windows.csv` counts these labels
+(`n_teacher_labelled`), the greedy decisions on them and those taking the label (`n_exploit_teacher`,
+`n_teacher_agree`), and the cost of the teacher (`teacher_queries`, `teacher_simulations`, `teacher_time`).
+
+**Scenarios.** The training uses the 31 scenarios of `--train_filter` (by default those of
+`ExpertAgent/DeepQExpert/train.py`), and the evaluation the first 10 scenarios of the environment (0000 to 0009):
+9 of them are not training scenarios, only 0003 is. `run.json` gives both lists (`train_chronics`,
+`eval_chronics_unseen`). To train on more scenarios, none of them evaluated, for instance 199:
+`--train_filter '^(?!000).*[27]$'` (the cache of the scenarios takes about 0.6 MB each).
 
 ### Reward
 
@@ -216,6 +246,12 @@ over. The rewards are defined in [`ExpertAgent/DeepQExpert/rewards.py`](../../Ex
    sbatch demo/training_dashboard/slurm_train.sh $COMMON --obs_attrs rho,topo_vect,line_status \
        --epsilon_unlabelled 0.3 --study targeted
    ```
+   The 4 variants (20 runs) with the teacher of the states the rules do not solve, on 199 training scenarios:
+   ```bash
+   VARIANTS="expert zone baseline oracle" sbatch --array=0-19 demo/training_dashboard/slurm_train.sh $COMMON \
+       --obs_attrs rho,topo_vect,line_status --epsilon_unlabelled 0.3 --teach_unlabelled \
+       --train_filter '^(?!000).*[27]$' --study taught
+   ```
    Each run prints one line every 1000 steps in `slurm_logs/`, and `run.json` gives its status
    (`running`, `finished` or `failed: ...`).
 
@@ -241,7 +277,7 @@ A run cannot be resumed: if a job reaches its time limit, train it again with `-
 | `run.json` | variant, seed, all the parameters, git commit, host, status and duration |
 | `grid.json` | the grid (substations, lines, layout), to draw it without grid2op |
 | `episodes.csv` | one row per training episode: length, reward, how it ended (`game_over`, or `cap` when the curriculum of the training stops it), scenario, number of actions exploited / explored at random / explored from the expert |
-| `windows.csv` | one row per 1000 steps: $\varepsilon$, $\varepsilon_2$, loss, explorations, stressed states, expert queries and their time; mean highest Q-value of the decisions; with the rules: temporal difference and margin losses, labelled steps (`n_labelled`, `n_label_revert`), greedy decisions on a labelled step and those taking the label (`n_exploit_labelled`, `n_rule_agree`), reconnections, states without label and explorations there (`n_unlabelled`, `n_explore_unlabelled`) |
+| `windows.csv` | one row per 1000 steps: $\varepsilon$, $\varepsilon_2$, loss, explorations, stressed states, expert queries and their time; mean highest Q-value of the decisions; with the rules: temporal difference and margin losses, labelled steps (`n_labelled`, `n_label_revert`), greedy decisions on a labelled step and those taking the label (`n_exploit_labelled`, `n_rule_agree`), reconnections, states without label and explorations there (`n_unlabelled`, `n_explore_unlabelled`); labels of the teacher of these states and their cost (`n_teacher_labelled`, `n_exploit_teacher`, `n_teacher_agree`, `teacher_queries`, `teacher_simulations`, `teacher_time`) |
 | `decisions.jsonl` | snapshots of single decisions: state of the grid ($\rho$, lines in service), action, how it was chosen, zone of interest of the expert, distance between the action and the zone; with the rules, their label and whether a line was reconnected |
 | `eval.csv` | every `--eval_every` steps, the greedy policy (no exploration, with the reconnection if `--reconnect`) played on 10 fixed scenarios for one week (2016 steps): steps survived and reward |
 | `eval_do_nothing.csv` | the same for "do nothing", as reference |
@@ -272,6 +308,8 @@ them by study. It rereads the files every minute, so it can also follow runs sti
   "do nothing" (and "rules alone" when the study uses the rules) as reference. Against training steps, or training
   time: the expert costs computation time, and the comparison should hold on both.
 - **Does the network learn the rules?**: when the rules give an action, share of the greedy decisions that take it.
+- **Where the rules stop**: in the states without rule label, share of the greedy decisions taking the action of the
+  teacher (with `--teach_unlabelled`), and explorations made there.
 - **Are the Q-values sound?**: mean highest Q-value of the decisions; above the maximum return ($1/(1-0.99) = 100$
   with a reward between 0 and 1), the training diverged.
 - **How the agents explore**: explorations per 1000 steps, guided by the expert or random, per variant.
