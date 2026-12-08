@@ -19,7 +19,7 @@ from ExpertAgent.DeepQExpert.DeepQ_NN import DeepQ_NN
 from ExpertAgent.DeepQExpert.DeepQ_NNParam import DeepQ_NNParam
 
 from ExpertAgent.DeepQExpert.heuristics import RecoPowerlineModule, RecoverInitTopoModule, TopoNNTopKModule
-from ExpertAgent.DeepQExpert.rules import GridRules, NO_LABEL, future_injections
+from ExpertAgent.DeepQExpert.rules import GridRules, NO_LABEL, future_injections, radial_action_ids
 
 
 DEFAULT_NAME = "DeepQExpert"
@@ -204,8 +204,11 @@ class DeepQExpert(DeepQAgentCustom):
         # the label of the rules is needed by the teacher and by the exploration that depends on the state
         use_teacher = tp_custom is not None and (tp_custom.rule_weight > 0 or targeted)
         bootstrap_truncation = tp_custom is not None and bool(tp_custom.bootstrap_truncation)
-        self.rules = GridRules(env.action_space, all_actions, tp_custom.rule_rho_safe, tp_custom.rule_rho_danger) \
-            if (use_reconnect or use_teacher) else None
+        self.rules = None
+        if use_reconnect or use_teacher:
+            excluded = radial_action_ids(env.action_space, all_actions) if tp_custom.teacher_no_radial else ()
+            self.rules = GridRules(env.action_space, all_actions, tp_custom.rule_rho_safe, tp_custom.rule_rho_danger,
+                                   revert_danger=bool(tp_custom.rule_revert_danger), excluded_ids=excluded)
         self._current_label = NO_LABEL
 
         self._init_replay_buffer()

@@ -64,6 +64,14 @@ class TrainingParamCustom(TrainingParam):
       do nothing, with the real next injections of the scenario (the teacher sees the future, the network does not).
       The label is the candidate that survives the most steps, then of lowest maximum rho over them, if it does
       better than do nothing over the same steps.
+    - ``rule_revert_danger``: if 1, one more label of the rules: when the grid is in danger (do nothing keeps the
+      most loaded line above ``rule_rho_danger``), putting a substation back in its reference topology is the label
+      if it lowers the maximum rho, even if it stays above ``rule_rho_safe``. It is a label of the loss only: the
+      network learns it (or not), nothing forces it at play time.
+    - ``teacher_no_radial``: if 1, the teacher of the states without label never labels an action that leaves a
+      generator or a load on a bus connected to the grid by a single line (see
+      :func:`ExpertAgent.DeepQExpert.rules.radial_action_ids`): such a topology can relieve the grid for a while,
+      then end in a game over when this line overloads and trips. The agent can still play these actions.
     """
     _tol_float_equal = float(1e-8)
     EXPERT_EXPLORATIONS = ("actions", "zone")
@@ -74,7 +82,7 @@ class TrainingParamCustom(TrainingParam):
                  "min_iter", "max_iter", "update_tensorboard_freq", "save_model_each", "_update_nb_iter",
                  "step_increase_nb_iter", "min_observe", "sample_one_random_action_begin",
                  "step_for_final_epsilon2", "expert_zone_size", "reconnect", "bootstrap_truncation",
-                 "n_step", "teacher_horizon", "teacher_top"]
+                 "n_step", "teacher_horizon", "teacher_top", "rule_revert_danger", "teacher_no_radial"]
 
     _float_attr = ["_final_epsilon", "_initial_epsilon", "_final_epsilon2", "_initial_epsilon2",
                    "lr", "lr_decay_steps", "lr_decay_rate", "discount_factor", "tau", "oversampling_rate",
@@ -140,6 +148,8 @@ class TrainingParamCustom(TrainingParam):
                  unlabelled_teacher="none",
                  teacher_horizon=0,
                  teacher_top=5,
+                 rule_revert_danger=0,
+                 teacher_no_radial=0,
                  ):
         super().__init__(buffer_size,minibatch_size,step_for_final_epsilon, min_observation, final_epsilon, initial_epsilon, lr, lr_decay_steps, lr_decay_rate, \
                          num_frames, discount_factor, tau, update_freq, min_iter, max_iter, update_nb_iter, step_increase_nb_iter, update_tensorboard_freq, \
@@ -164,6 +174,8 @@ class TrainingParamCustom(TrainingParam):
         self.n_step = int(n_step)
         self.teacher_horizon = int(teacher_horizon)
         self.teacher_top = int(teacher_top)
+        self.rule_revert_danger = int(rule_revert_danger)
+        self.teacher_no_radial = int(teacher_no_radial)
         if self.n_step < 1:
             raise ValueError(f"n_step should be at least 1, not {n_step}")
         self._compute_exp_facto2()

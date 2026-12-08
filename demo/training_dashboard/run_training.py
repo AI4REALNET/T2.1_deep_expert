@@ -128,6 +128,13 @@ def parse_args(argv=None):
     rules.add_argument("--teacher_top", type=int, default=5,
                        help="with --teacher_horizon: number of candidates (lowest simulated max rho at the next step) "
                             "judged over the horizon")
+    rules.add_argument("--rule_revert_danger", action="store_true",
+                       help="training label only: when the grid is in danger (do nothing keeps the max rho above "
+                            "--rule_rho_danger), the rules label the return of a substation to its reference topology "
+                            "if it lowers the max rho, even above --rule_rho_safe. Needs --rule_weight > 0")
+    rules.add_argument("--teacher_no_radial", action="store_true",
+                       help="with --teach_unlabelled: the teacher never labels an action that leaves a generator or a "
+                            "load on a bus connected to the grid by a single line (the agent can still play them)")
     rules.add_argument("--epsilon_unlabelled", type=float, default=None,
                        help="exploration that depends on the state: in the states where the rules give no label, "
                             "the agent explores with probability max(epsilon, this value), elsewhere with epsilon; "
@@ -228,6 +235,20 @@ def main(argv=None):
     from ExpertAgent.DeepQExpert.trainingParam import TrainingParamCustom
     from ExpertAgent.DeepQExpert.training_recorder import TrainingRecorder
 
+    # checked before the run folder is created
+    if args.variant == "oracle" and not args.teach_unlabelled:
+        raise SystemExit("error: the oracle variant needs --teach_unlabelled (else it is the baseline)")
+    if args.teach_unlabelled and args.rule_weight <= 0:
+        raise SystemExit("error: --teach_unlabelled needs --rule_weight > 0")
+    if args.teacher_horizon > 0 and not args.teach_unlabelled:
+        raise SystemExit("error: --teacher_horizon needs --teach_unlabelled")
+    if args.n_step < 1:
+        raise SystemExit("error: --n_step should be at least 1")
+    if args.rule_revert_danger and args.rule_weight <= 0:
+        raise SystemExit("error: --rule_revert_danger needs --rule_weight > 0 (it is a label of the rule loss)")
+    if args.teacher_no_radial and not args.teach_unlabelled:
+        raise SystemExit("error: --teacher_no_radial needs --teach_unlabelled")
+
     run_dir = get_run_dir(args.env_name, DEFAULT_NAME, run_name, create=False)
     if os.path.exists(os.path.join(run_dir, "run.json")) and not args.overwrite:
         raise SystemExit(f"error: the run {run_dir} already exists (use --overwrite to replace it)")
@@ -240,14 +261,6 @@ def main(argv=None):
     env, eval_env, env_path, train_chronics, eval_chronics = make_envs(args)
 
     expert = args.variant in ("expert", "zone")
-    if args.variant == "oracle" and not args.teach_unlabelled:
-        raise SystemExit("error: the oracle variant needs --teach_unlabelled (else it is the baseline)")
-    if args.teach_unlabelled and args.rule_weight <= 0:
-        raise SystemExit("error: --teach_unlabelled needs --rule_weight > 0")
-    if args.teacher_horizon > 0 and not args.teach_unlabelled:
-        raise SystemExit("error: --teacher_horizon needs --teach_unlabelled")
-    if args.n_step < 1:
-        raise SystemExit("error: --n_step should be at least 1")
     tp = TrainingParamCustom()
     # same training parameters as ExpertAgent/DeepQExpert/train.py
     tp.lr = 1e-4
@@ -289,6 +302,8 @@ def main(argv=None):
     tp.rule_rho_danger = args.rule_rho_danger
     tp.epsilon_unlabelled = -1. if args.epsilon_unlabelled is None else args.epsilon_unlabelled
     tp.unlabelled_teacher = UNLABELLED_TEACHER[args.variant] if args.teach_unlabelled else "none"
+    tp.rule_revert_danger = int(args.rule_revert_danger)
+    tp.teacher_no_radial = int(args.teacher_no_radial)
     sizes = [int(x) for x in args.sizes.split(",") if x.strip()]
 
     li_attr_obs_X = [a.strip() for a in args.obs_attrs.split(",") if a.strip()]

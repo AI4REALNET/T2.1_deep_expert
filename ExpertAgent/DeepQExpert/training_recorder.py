@@ -84,7 +84,8 @@ class TrainingRecorder:
                       "q_max_mean", "td_loss", "margin_loss", "n_labelled", "n_label_revert", "n_exploit_labelled",
                       "n_rule_agree", "n_reconnect", "n_unlabelled", "n_explore_unlabelled",
                       "n_teacher_labelled", "n_exploit_teacher", "n_teacher_agree", "teacher_queries",
-                      "teacher_simulations", "teacher_time", "teacher_lookahead_steps"]
+                      "teacher_simulations", "teacher_time", "teacher_lookahead_steps",
+                      "n_label_danger", "n_exploit_danger", "n_danger_agree"]
     EVAL_COLUMNS = ["step", "chronic", "survived", "max_steps", "reward", "wall_time"]
 
     def __init__(self,
@@ -274,6 +275,11 @@ class TrainingRecorder:
                 if self._last_source == "exploit":
                     self._win["n_exploit_labelled"] += 1
                     self._win["n_rule_agree"] += int(int(action_id) == label)
+                if rules.get("label_kind") == "revert_danger":
+                    self._win["n_label_danger"] += 1
+                    if self._last_source == "exploit":
+                        self._win["n_exploit_danger"] += 1
+                        self._win["n_danger_agree"] += int(int(action_id) == label)
             self._win["n_reconnect"] += int(bool(rules.get("reconnected")))
         stats = getattr(agent.deep_q, "last_train_stats", None) if agent.deep_q is not None else None
         if stats and stats.get("update") != self._last_update:

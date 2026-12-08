@@ -102,6 +102,8 @@ Each call trains one agent and writes it in `local_data/l2rpn_case14_sandbox/Dee
 | `--teach_unlabelled` | off | in the states without rule label, the label is the best simulated action of the expert (`expert`), of its zone (`zone`) or of all the actions (`oracle`); none for `baseline` |
 | `--teacher_horizon` | 0 | with `--teach_unlabelled`: judge the candidates over this number of steps instead of the next one, see [below](#fixed-rules-and-the-rules-as-teacher) |
 | `--teacher_top` | 5 | with `--teacher_horizon`: number of candidates judged over the horizon |
+| `--rule_revert_danger` | off | one more label of the rules (training only): when do nothing leaves the grid in danger, put back the substation whose return lowers the max $\rho$, see [below](#fixed-rules-and-the-rules-as-teacher) |
+| `--teacher_no_radial` | off | with `--teach_unlabelled`: the teacher never labels an action that leaves a generator or a load on a bus fed by a single line (the agent can still play them) |
 | `--train_filter` | `.*((03)\|(72)\|(57))$` | regular expression on the names of the training scenarios (31 by default) |
 | `--eval_every` | 20000 | steps between two evaluations of the greedy policy |
 | `--snapshot_every` | 250 | steps between two sampled decisions (see below) |
@@ -195,9 +197,9 @@ longer possible, while the expert keeps proposing a few candidates. `windows.csv
 The expert agents learned one move: split substation 4 (action 80) when the max $\rho$ reaches about 0.93, and put
 it back (the revert label of the rules) about 100 steps later, when the load has dropped. The zone and oracle agents
 learned action 138 (a split of substation 5) instead: its simulated max $\rho$ one step ahead is the lowest, which
-is what their teacher measures, but two steps later the grid splits apart (game over). The reference "rules + best of
-the 179 actions" above survives because it simulates again at every step and leaves 138 in time; a network that has
-learned 138 does not. Two consequences, addressed by two options:
+is what their teacher measures, but it can end in a game over later (see the study `lookahead` below for the
+mechanism). The reference "rules + best of the 179 actions" above survives because it simulates again at every step
+and leaves 138 in time; a network that has learned 138 does not. Two options were tried first:
 
 - **The teacher judges an action over several steps** (`--teacher_horizon`, e.g. 12 steps = 1 hour). The
   `--teacher_top` candidates of lowest simulated max $\rho$ at the next step are played, then do nothing, in a
@@ -215,6 +217,45 @@ learned 138 does not. Two consequences, addressed by two options:
   target, a game over two steps after an action needs several updates, in states that were visited, to reach the
   Q-value of the action; with n-step returns it reaches it in one. The returns are those of the actions actually
   played (with exploration), as in Rainbow: a small bias, for a faster propagation.
+
+**Results of the look-ahead, and the trap of action 138.** Study `lookahead` (the same with `--teacher_horizon 12
+--n_step 5`), 50 unseen scenarios:
+
+| Policy (50 unseen scenarios) | `taught` | `lookahead` | Actions used |
+|---|---|---|---|
+| do nothing = rules alone | 1092 | 1092 | – |
+| baseline | 1092 | 1090 ± 4 | almost none |
+| expert | 1421 (32 / 0) | 1415 ± 6 (31–32 / 0–1) | 80 + 69 |
+| zone | 903 ± 30 | 833 ± 29 | 138 + 84 |
+| oracle | 893 ± 60 | 859 ± 39 | 138 + 84 |
+
+No gain, for 1.6 to 2 times the training time. Replaying the zone agents shows why:
+
+- **They play 138 where the teacher is not asked.** At a max $\rho$ of 0.90 to 0.94, do nothing keeps the grid
+  below `--rule_rho_danger`: the rules give the label "do nothing", and the network overrides it with 138, learned
+  in the more stressed states nearby where the teacher labels it. Greedy, the network takes the teacher label in
+  only 8 to 17% of the states without rule label.
+- **The cost of 138 comes about 45 steps later, beyond any horizon tried.** 138 leaves generator 3 on a bus fed by
+  line 7 alone. For the next hour it is better than do nothing (max $\rho$ 0.906 against 0.960, scenario 0010), so
+  the 12-step look-ahead approves it. When generator 3 ramps up (15.6 to 24.6 MW), all its power goes through line
+  7, which overloads (0.83 to 1.03) and trips: the generator is cut off ("non connected grid") at step 424, where
+  do nothing reaches 515 (line 7 at 0.69 in the reference topology).
+- **The rules do not undo it**: they put a substation back only if its max $\rho$ then stays below
+  `--rule_rho_safe` (0.8); here it would be 0.89. Putting substation 5 back at step 419 saves the scenario.
+
+70 of the 179 actions leave a generator or a load on a bus fed by a single line ("radial" topologies, among them
+138 and several frequent labels of the look-ahead teacher: 71, 87, 88, 147); 80, 69 and 84 are not. Two options keep
+the expert knowledge on the side of the training, so that what the network does in evaluation is what it learned:
+
+- **`--rule_revert_danger`**: one more label of the rules. When do nothing leaves the grid in danger (game over or
+  max $\rho$ above `--rule_rho_danger`), the label is the return of a substation to its reference topology that
+  lowers the max $\rho$ the most, even above `--rule_rho_safe`. It takes priority over the teacher of the states
+  without label. Nothing forces it at play time: `windows.csv` counts these labels and how often the greedy network
+  takes them (`n_label_danger`, `n_exploit_danger`, `n_danger_agree`), and `evaluate.py --with_revert_danger`
+  measures what the network did not learn of it (the network alone against the network plus the rule at play time).
+- **`--teacher_no_radial`**: the teacher never labels a radial action. The agent keeps the 179 actions and can still
+  play them: whether it learns to avoid them is part of the result. Removing them from the action space would be a
+  heuristic of the designer, not something learned.
 
 **Scenarios.** The training uses the 31 scenarios of `--train_filter` (by default those of
 `ExpertAgent/DeepQExpert/train.py`), and the evaluation the first 10 scenarios of the environment (0000 to 0009):
@@ -297,6 +338,15 @@ over. The rewards are defined in [`ExpertAgent/DeepQExpert/rewards.py`](../../Ex
        --obs_attrs rho,topo_vect,line_status --epsilon_unlabelled 0.3 --teach_unlabelled \
        --teacher_horizon 12 --n_step 5 --train_filter '^(?!000).*[27]$' --study lookahead
    ```
+   The same as `taught` (one-step teacher) with the revert label in danger and a teacher that avoids the radial
+   topologies:
+   ```bash
+   VARIANTS="expert zone baseline oracle" sbatch --array=0-19 demo/training_dashboard/slurm_train.sh $COMMON \
+       --obs_attrs rho,topo_vect,line_status --epsilon_unlabelled 0.3 --teach_unlabelled \
+       --rule_revert_danger --teacher_no_radial --train_filter '^(?!000).*[27]$' --study safe
+   ```
+   Define `COMMON` in the same shell as `sbatch` (check with `echo "$COMMON"`): if it is empty, the runs stop at once
+   with `error: --teach_unlabelled needs --rule_weight > 0`.
    Keep the single quotes around the filter: `!` and `$` must reach python unchanged.
    Each run prints one line every 1000 steps in `slurm_logs/`, and `run.json` gives its status
    (`running`, `finished` or `failed: ...`).
@@ -324,7 +374,7 @@ A run cannot be resumed: if a job reaches its time limit, train it again with `-
 | `run.json` | variant, seed, all the parameters, git commit, host, status and duration |
 | `grid.json` | the grid (substations, lines, layout), to draw it without grid2op |
 | `episodes.csv` | one row per training episode: length, reward, how it ended (`game_over`, or `cap` when the curriculum of the training stops it), scenario, number of actions exploited / explored at random / explored from the expert |
-| `windows.csv` | one row per 1000 steps: $\varepsilon$, $\varepsilon_2$, loss, explorations, stressed states, expert queries and their time; mean highest Q-value of the decisions; with the rules: temporal difference and margin losses, labelled steps (`n_labelled`, `n_label_revert`), greedy decisions on a labelled step and those taking the label (`n_exploit_labelled`, `n_rule_agree`), reconnections, states without label and explorations there (`n_unlabelled`, `n_explore_unlabelled`); labels of the teacher of these states and their cost (`n_teacher_labelled`, `n_exploit_teacher`, `n_teacher_agree`, `teacher_queries`, `teacher_simulations`, `teacher_time`, `teacher_lookahead_steps`) |
+| `windows.csv` | one row per 1000 steps: $\varepsilon$, $\varepsilon_2$, loss, explorations, stressed states, expert queries and their time; mean highest Q-value of the decisions; with the rules: temporal difference and margin losses, labelled steps (`n_labelled`, `n_label_revert`), greedy decisions on a labelled step and those taking the label (`n_exploit_labelled`, `n_rule_agree`), reconnections, states without label and explorations there (`n_unlabelled`, `n_explore_unlabelled`); labels of the teacher of these states and their cost (`n_teacher_labelled`, `n_exploit_teacher`, `n_teacher_agree`, `teacher_queries`, `teacher_simulations`, `teacher_time`, `teacher_lookahead_steps`); with `--rule_revert_danger`, its labels, the greedy decisions on them and those taking them (`n_label_danger`, `n_exploit_danger`, `n_danger_agree`) |
 | `decisions.jsonl` | snapshots of single decisions: state of the grid ($\rho$, lines in service), action, how it was chosen, zone of interest of the expert, distance between the action and the zone; with the rules, their label and whether a line was reconnected |
 | `eval.csv` | every `--eval_every` steps, the greedy policy (no exploration, with the reconnection if `--reconnect`) played on 10 fixed scenarios for one week (2016 steps): steps survived and reward |
 | `eval_do_nothing.csv` | the same for "do nothing", as reference |
@@ -332,6 +382,7 @@ A run cannot be resumed: if a job reaches its time limit, train it again with `-
 | `model/`, `logs/` | the trained network and the tensorboard logs |
 | `eval_unseen.csv` | written by `evaluate.py`: the final greedy policy on scenarios none of the runs of the study saw in training: steps survived, reward, actions taken (other than do nothing) |
 | `eval_unseen_do_nothing.csv`, `eval_unseen_rules.csv` | the same for the two references (first run of the study only) |
+| `eval_unseen_revert_danger.csv`, `eval_unseen_rules_danger.csv` | with `evaluate.py --with_revert_danger`: the network plus the revert rule in danger at play time (`n_rule_overrides`: steps where the rule replaced the action of the network), and the rules alone with it (first run only) |
 
 A decision is recorded at every exploration guided by the expert (`"reason": "expert"`), and, in all variants, at the
 first stressed step every `--snapshot_every` steps (`"reason": "sample"`): the sampled decisions are the ones to
@@ -356,6 +407,11 @@ scenario, as well as do nothing and the rules alone. It prints, per run and per 
 scenarios survived to the end, the scenarios where it does better or worse than do nothing, and the actions it uses;
 the summary also goes to `<study>_eval_unseen.csv`, next to the runs. A policy already evaluated on the same scenarios
 is not played again (`--overwrite` to replay it). About 5 minutes per run and per process for 50 scenarios.
+
+The policy evaluated is the network alone: the expert knowledge is meant to be learned in training. As a diagnostic,
+`--with_revert_danger` also plays each run with the revert rule in danger applied at play time (and the rules alone
+with it): if the network alone is close to the network plus the rule, it learned the rule; the gap is what it did not
+learn.
 
 ## Dashboard
 

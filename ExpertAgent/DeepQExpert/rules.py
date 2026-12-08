@@ -8,16 +8,20 @@
 
   * put a substation back in its reference topology (all its elements on bus 1) if the simulation keeps the most
     loaded line below ``rho_safe`` (the one of lowest maximum rho if several substations can be put back);
-  * else do nothing.
+  * else do nothing;
+  * with ``revert_danger``: if do nothing leaves the grid in danger (game over or most loaded line above
+    ``rho_danger``), put back the substation whose return lowers the maximum rho the most (label kind
+    ``"revert_danger"``), even if it stays above ``rho_safe``.
 
-  The label is given only when the rules solve the situation: the simulation of the rule action ends without game
-  over and with the most loaded line below ``rho_danger``. Else (the grid is stressed and the rules do not relieve
+  Otherwise the label is given only when the rules solve the situation: the simulation of the rule action ends
+  without game over and with the most loaded line below ``rho_danger``. Else (the grid is stressed and the rules do not relieve
   it), there is no label and the network learns from the reward only, unless a teacher of these states is used:
 - :meth:`GridRules.best_action`: in the states without label of the rules, the candidate (actions of the expert,
   of its zone, or all the actions) of lowest simulated maximum rho, if it does better than do nothing. With a
   look-ahead (``teacher_horizon``), the best candidates are judged over several steps (the candidate, then do
   nothing), with the real next injections of the scenario (:func:`future_injections`): the teacher sees the
-  future, the network does not.
+  future, the network does not. The candidates in ``excluded_ids`` are never labels (for instance the actions of
+  :func:`radial_action_ids`).
 
 All the simulations are made from the current observation (``obs.simulate`` or a forecast environment built from it)
 and do not change the random draws of numpy.
@@ -32,11 +36,14 @@ NO_LABEL = -1
 class GridRules:
     """The fixed rules, for the actions ``all_actions`` of the agent (the list of its converter)."""
 
-    def __init__(self, action_space, all_actions, rho_safe: float = 0.8, rho_danger: float = 0.95):
+    def __init__(self, action_space, all_actions, rho_safe: float = 0.8, rho_danger: float = 0.95,
+                 revert_danger: bool = False, excluded_ids=()):
         self.action_space = action_space
         self.all_actions = list(all_actions)
         self.rho_safe = float(rho_safe)
         self.rho_danger = float(rho_danger)
+        self.revert_danger = bool(revert_danger)
+        self.excluded_ids = frozenset(int(i) for i in excluded_ids)
         self._do_nothing = action_space({})
         self.topo_to_sub = np.asarray(action_space._topo_vect_to_sub, dtype=int)
 
@@ -126,10 +133,12 @@ class GridRules:
     # ------------------------------------------------------------------ teacher
     @_keep_rng
     def teacher(self, obs) -> Tuple[int, Optional[str]]:
-        """(label, kind): the id of the action the rules would take and ``"revert"`` or ``"do_nothing"``, or
-        ``(NO_LABEL, None)`` when the rules do not solve the situation"""
+        """(label, kind): the id of the action the rules would take and ``"revert"``, ``"do_nothing"`` or
+        ``"revert_danger"`` (with ``revert_danger``), or ``(NO_LABEL, None)`` when the rules do not solve the
+        situation"""
         cooldown = np.asarray(obs.time_before_cooldown_sub)
         best, best_rho = None, np.inf
+        any_best, any_rho = None, np.inf  # best return to the reference topology, whatever its max rho
         for sub in self.subs_off_reference(obs):
             action_id = self.reference_ids.get(sub)
             if action_id is None or cooldown[sub] > 0:
@@ -137,11 +146,15 @@ class GridRules:
             ok, rho, _ = self._simulate(obs, self.all_actions[action_id])
             if ok and rho < self.rho_safe and rho < best_rho:
                 best, best_rho = action_id, rho
+            if ok and rho < any_rho:
+                any_best, any_rho = action_id, rho
         if best is not None:
             return best, "revert"
         ok, rho, _ = self._simulate(obs, self._do_nothing)
         if ok and rho < self.rho_danger:
             return self.do_nothing_id, "do_nothing"
+        if self.revert_danger and any_best is not None and (not ok or any_rho < rho):
+            return any_best, "revert_danger"
         return NO_LABEL, None
 
     @_keep_rng
@@ -161,7 +174,7 @@ class GridRules:
         n_sim = 1
         ranked = []
         for action_id in candidate_ids:
-            if action_id == self.do_nothing_id:
+            if action_id == self.do_nothing_id or action_id in self.excluded_ids:
                 continue
             ok_a, rho, _ = self._simulate(obs, self.all_actions[action_id])
             n_sim += 1
@@ -209,7 +222,7 @@ class GridRules:
         """The rules alone (for the evaluation): reconnection, else back to the reference topology, else do
         nothing"""
         label, kind = self.teacher(obs)
-        action = self.all_actions[label] if kind == "revert" else self._do_nothing
+        action = self.all_actions[label] if kind in ("revert", "revert_danger") else self._do_nothing
         return self.with_reconnection(obs, action)[0]
 
     _keep_rng = staticmethod(_keep_rng)
@@ -233,3 +246,30 @@ def future_injections(env, obs, horizon: int):
     except (AttributeError, IndexError, TypeError):
         return None
     return future if len(future["load_p"]) > 0 else None
+
+
+def radial_action_ids(action_space, all_actions):
+    """Ids of the actions of ``all_actions`` that leave a generator or a load on a bus connected to the rest of the
+    grid by a single line, in one of the substations they change. Such a topology can relieve the grid for a while,
+    then end in a game over: when this line overloads and trips (for instance when the generator ramps up), the
+    element is cut off from the grid. On l2rpn_case14_sandbox, 70 of the 179 topological actions are radial."""
+    topo_to_sub = np.asarray(action_space._topo_vect_to_sub, dtype=int)
+    line_pos = set(np.asarray(action_space.line_or_pos_topo_vect).tolist()) \
+        | set(np.asarray(action_space.line_ex_pos_topo_vect).tolist())
+    injection_pos = set(np.asarray(action_space.gen_pos_topo_vect).tolist()) \
+        | set(np.asarray(action_space.load_pos_topo_vect).tolist())
+    radial = []
+    for action_id, action in enumerate(all_actions):
+        set_bus = np.asarray(action.set_bus)
+        changed = np.where(set_bus != 0)[0]
+        found = False
+        for sub in set(topo_to_sub[changed].tolist()):
+            in_sub = changed[topo_to_sub[changed] == sub]
+            for bus in (1, 2):
+                elements = [int(p) for p in in_sub if set_bus[p] == bus]
+                n_lines = sum(p in line_pos for p in elements)
+                if n_lines == 1 and any(p in injection_pos for p in elements):
+                    found = True
+        if found:
+            radial.append(action_id)
+    return radial
