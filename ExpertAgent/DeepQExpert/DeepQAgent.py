@@ -1,12 +1,49 @@
+import os
+import copy
+import collections
+import random
 import numpy as np
 from grid2op.Converter import IdToAct
 from l2rpn_baselines.utils.deepQAgent import DeepQAgent
+from l2rpn_baselines.utils.replayBuffer import ReplayBuffer
+
+from ExpertAgent.DeepQExpert.trainingParam import TrainingParamCustom
 
 try:
     import tensorflow as tf
     _CAN_USE_TENSORFLOW = True
 except ImportError:
     _CAN_USE_TENSORFLOW = False
+
+class LabelledReplayBuffer(ReplayBuffer):
+    """The replay buffer of l2rpn_baselines, where each transition also keeps the label of the rules (the action
+    the rules would take, -1 if none, see :mod:`ExpertAgent.DeepQExpert.rules`). The sampling is the same.
+
+    With ``n_step`` > 1, a transition also keeps the number of rewards summed in ``r`` (its next state ``s2`` is
+    reached that many steps later): sampling then returns 7 arrays instead of 6."""
+
+    def __init__(self, buffer_size, n_step=1):
+        super().__init__(buffer_size)
+        self.n_step = int(n_step)
+
+    def add(self, s, a, r, d, s2, label=-1, n=1):
+        if np.any(~np.isfinite(s)) or np.any(~np.isfinite(s2)) or np.any(~np.isfinite(r)):
+            raise RuntimeError("Infinite value somwhere in at least one of the state")
+        if self.n_step > 1:
+            experience = copy.deepcopy((s, a, r, d, s2, int(label), int(n)))
+        else:
+            experience = copy.deepcopy((s, a, r, d, s2, int(label)))
+        if self.count < self.buffer_size:
+            self.buffer.append(experience)
+            self.count += 1
+        else:
+            self.buffer.popleft()
+            self.buffer.append(experience)
+
+    def sample(self, batch_size):
+        batch = random.sample(self.buffer, min(self.count, batch_size))
+        return tuple(map(np.array, zip(*batch)))
+
 
 class DeepQAgentCustom(DeepQAgent):
     def __init__(self,
@@ -52,6 +89,84 @@ class DeepQAgentCustom(DeepQAgent):
             converter.filter_action(filter_fun)
         return converter.all_actions
     
+    def load(self, path):
+        """Same as :func:`DeepQAgent.load`, but the training parameters are read back as
+        :class:`TrainingParamCustom` (the base class would drop the parameters of the expert exploration)."""
+        tmp_me = os.path.join(path, self.name)
+        if not os.path.exists(tmp_me):
+            raise RuntimeError("The model should be stored in \"{}\". But this appears to be empty".format(tmp_me))
+        self._load_action_space(tmp_me)
+        self._training_param = TrainingParamCustom.from_json(os.path.join(tmp_me, "training_params.json"))
+        self.deep_q = self._nn_archi.make_nn(self._training_param)
+        try:
+            self.deep_q.load_network(tmp_me, name=self.name)
+        except Exception as e:
+            raise RuntimeError("Impossible to load the model located at \"{}\" with error \n{}".format(path, e))
+        for nm_attr in ["_time_step_lived", "_nb_chosen", "_proba"]:
+            conv_path = os.path.join(tmp_me, "{}.npy".format(nm_attr))
+            if os.path.exists(conv_path):
+                setattr(self, nm_attr, np.load(file=conv_path))
+
+    def _init_replay_buffer(self):
+        """The buffer of l2rpn_baselines, or one that keeps the labels of the rules when they teach the network"""
+        tp = self._training_param
+        if isinstance(tp, TrainingParamCustom) and (tp.rule_weight > 0 or tp.n_step > 1):
+            self.replay_buffer = LabelledReplayBuffer(tp.buffer_size, tp.n_step)
+        else:
+            super()._init_replay_buffer()
+        self._n_step_queue = collections.deque()
+
+    def _store_new_state(self, initial_state, predict_movement_int, reward, done, new_state):
+        """Same as l2rpn_baselines, with the label of the rules (:attr:`_current_label`) if the buffer keeps them"""
+        if not isinstance(self.replay_buffer, LabelledReplayBuffer):
+            return super()._store_new_state(initial_state, predict_movement_int, reward, done, new_state)
+        label = getattr(self, "_current_label", -1)
+        if self.replay_buffer.n_step <= 1:
+            for i_s, pm_i, rew, d, ns in zip(initial_state, predict_movement_int, reward, done, new_state):
+                self.replay_buffer.add(i_s, pm_i, rew, d, ns, label)
+            return
+        # n-step returns (a single environment): the transition that starts n steps before is complete
+        queue = self._n_step_queue
+        queue.append((initial_state[0], predict_movement_int[0], float(reward[0]), done[0], new_state[0], label))
+        if len(queue) >= self.replay_buffer.n_step:
+            self._add_n_step(len(queue))
+            queue.popleft()
+        if getattr(self, "_episode_end", False) or bool(done[0]):
+            # end of the episode: the transitions that are left sum the rewards up to it
+            while queue:
+                self._add_n_step(len(queue))
+                queue.popleft()
+
+    def _add_n_step(self, n):
+        """Add to the buffer the transition that starts at the first one of :attr:`_n_step_queue`, with the
+        discounted sum of its ``n`` rewards and the next state and end of the ``n``-th one"""
+        queue = self._n_step_queue
+        gamma = float(self._training_param.discount_factor)
+        ret = sum(gamma ** k * queue[k][2] for k in range(n))
+        s, a, _, _, _, label = queue[0]
+        _, _, _, d, s2, _ = queue[n - 1]
+        self.replay_buffer.add(s, a, np.float32(ret), d, s2, label, n)
+
+    def _train_model(self, training_step):
+        """Same as l2rpn_baselines, with the training step of :class:`DeepQ_NN` when it is customised (Huber loss,
+        gradient clipping, rule teacher)"""
+        tp = self._training_param
+        if not (isinstance(tp, TrainingParamCustom) and tp.custom_training_step()):
+            return super()._train_model(training_step)
+        tp.tell_step(training_step)
+        if training_step > max(tp.min_observation, tp.minibatch_size) and tp.do_train():
+            batch = self.replay_buffer.sample(tp.minibatch_size)
+            labels = batch[5] if len(batch) > 5 else None
+            n_steps = batch[6] if len(batch) > 6 else None
+            loss = self.deep_q.train(*batch[:5], labels=labels, n_steps=n_steps)
+            optimizer = self.deep_q._optimizer_model
+            self.train_lr = float(np.asarray(optimizer.learning_rate))
+            if not np.isfinite(loss):
+                return False
+            self.deep_q.target_train()
+            self._losses[training_step:] = loss
+        return True
+
     def _fill_vectors(self, training_param):
         self._vector_size  = self.nb_ * training_param.update_tensorboard_freq
         self._actions_per_ksteps = np.zeros((self._vector_size, self.action_space.size()), dtype=int)

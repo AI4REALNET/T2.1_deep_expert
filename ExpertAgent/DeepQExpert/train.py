@@ -114,7 +114,7 @@ def train(env,
         if verbose:
             print("INFO: Reloading a model, training parameters will be ignored")
         agent.load(load_path)
-        training_param = baseline._training_param
+        training_param = agent._training_param
 
     agent.train(env,
                 iterations,
