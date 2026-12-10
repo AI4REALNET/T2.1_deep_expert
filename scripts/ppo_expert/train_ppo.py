@@ -103,13 +103,17 @@ def parse_args(argv=None):
     t.add_argument("--pretrain_epochs", type=int, default=20)
 
     o = p.add_argument_group("PPO")
-    o.add_argument("--lr", type=float, default=1e-3)
-    o.add_argument("--net_arch", default="800,1000,1000,800")
+    # agentRL uses 1e-3 and 800,1000,1000,800: with them the first updates saturate the tanh layers and the
+    # policy plays the same action in every state (that of agentRL too)
+    o.add_argument("--lr", type=float, default=3e-4)
+    o.add_argument("--net_arch", default="256,256")
+    o.add_argument("--target_kl", type=float, default=0.03,
+                   help="stops the epochs of an update when the policy moves more than that (0: no limit)")
     o.add_argument("--n_steps", type=int, default=2048)
     o.add_argument("--batch_size", type=int, default=64)
     o.add_argument("--n_epochs", type=int, default=10)
     o.add_argument("--gamma", type=float, default=0.99)
-    o.add_argument("--ent_coef", type=float, default=0.)
+    o.add_argument("--ent_coef", type=float, default=0.01)
     o.add_argument("--obs_attrs", default="rho")
 
     r = p.add_argument_group("recording")
@@ -307,6 +311,7 @@ def main(argv=None):
 
     model = PPO("MlpPolicy", denv, learning_rate=args.lr, n_steps=args.n_steps, batch_size=args.batch_size,
                 n_epochs=args.n_epochs, gamma=args.gamma, ent_coef=args.ent_coef, seed=args.seed, device="cpu",
+                target_kl=args.target_kl or None,
                 policy_kwargs={"net_arch": [int(x) for x in args.net_arch.split(",")]}, verbose=0)
     model.set_logger(configure(run_dir, ["csv"]))
     if cfg["expert_slots"] and args.expert_prior > 0:

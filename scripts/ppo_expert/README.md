@@ -44,7 +44,9 @@ control, outside this study.
 **The teacher** ([`imitation.py`](../../ExpertAgent/PPOExpert/imitation.py)) labels each danger state the agent
 visits: the candidate of lowest simulated max $\rho$ if it does better than do nothing, else do nothing. PPO only
 learns from its own trajectories, so the margin loss of DeepQExpert does not apply: the labels are imitated instead
-(cross-entropy, a few gradient steps after each PPO update, as in demo augmented policy gradient). The candidates
+(cross-entropy, a few gradient steps after each PPO update, as in demo augmented policy gradient). They run once
+the update is done: run between the rollout and the update, they would change the policy that played the rollout,
+and PPO would clip all its samples and learn nothing. The candidates
 are the 20 actions the policy prefers, 20 random ones, do nothing and the reference actions: the top-k simulation
 of the inference becomes a training signal. About 0.25 s per decision. `--teacher all` simulates all the actions
 (about 1.4 s). Radial actions are never labels (`--no-teacher_no_radial` to allow them).
@@ -79,7 +81,14 @@ python scripts/ppo_expert/train_ppo.py --variant taught --seed 0 --timesteps 100
 | `--pretrain_labels` | 0 | labels collected by following the teacher, imitated before the PPO training |
 | `--expert_slots`, `--expert_prior`, `--teacher_expert_rate` | 3, 0.2, 0.1 | `expert` variant, see above |
 | `--rho_danger`, `--rho_safe`, `--rho_reference` | 0.99, 0.9, 0.8 | thresholds of the heuristics (those of `ExpertAgentRL`) |
-| `--net_arch`, `--lr` | 800,1000,1000,800, 1e-3 | those of `ExpertAgentRL` |
+| `--net_arch`, `--lr`, `--target_kl`, `--ent_coef` | 256,256, 3e-4, 0.03, 0.01 | see below |
+
+**Why not the PPO settings of `ExpertAgentRL`** (800,1000,1000,800, learning rate 1e-3, no KL limit): with them
+the second and third updates move the policy by a KL of 20 or more, the tanh layers saturate and the network gives
+the same logits in every state. All the runs of the first study ended so (the greedy policy played one single
+action on the unseen scenarios), and so does the model of `ExpertAgentRL` (`PPO_SB3.zip`): over 10,035 danger
+states its preferred action is always the same, with probability 1.0. Its top-20 list barely changes either
+(23 different lists), so at inference the top-k simulation chooses, not the network.
 
 The 60 scenarios are split once for all runs: 40 for the training, 10 followed during the training (`eval.csv`),
 10 never played until `evaluate_ppo.py`.

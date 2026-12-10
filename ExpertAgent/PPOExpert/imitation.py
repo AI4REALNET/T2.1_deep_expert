@@ -171,7 +171,12 @@ def pretrain(model, buffer: LabelBuffer, epochs: int = 10, batch_size: int = 256
 
 
 class ImitationCallback(BaseCallback):
-    """After each PPO update (rollout), ``batches`` gradient steps on the labels of the teacher"""
+    """After each PPO update, ``batches`` gradient steps on the labels of the teacher
+
+    They run when the next rollout starts, so after ``model.train()``: run between the rollout and the
+    update, they would change the policy that collected the rollout, its probability ratios would all be
+    clipped and PPO would no longer learn.
+    """
 
     def __init__(self, buffer: LabelBuffer, weight: float = 1., decay: float = 1., batches: int = 20,
                  batch_size: int = 256, min_labels: int = 256, seed: int = 0):
@@ -189,7 +194,9 @@ class ImitationCallback(BaseCallback):
     def _on_step(self) -> bool:
         return True
 
-    def _on_rollout_end(self) -> None:
+    def _on_rollout_start(self) -> None:
+        if self.num_timesteps == 0:  # no update yet
+            return
         weight = self.weight * self.decay ** self.n_updates
         self.n_updates += 1
         if weight < 1e-6 or len(self.buffer) < self.min_labels:
